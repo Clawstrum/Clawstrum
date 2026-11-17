@@ -4,7 +4,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { configSchema } from '../src/config.js';
 import { Engine } from '../src/engine.js';
-import { isVoice, runTranscriber, transcribeVoiceNotes, TRANSCRIPT_NOTE } from '../src/voice.js';
+import {
+  isVoice,
+  runSpeaker,
+  runTranscriber,
+  transcribeVoiceNotes,
+  SPEAK_NOTE,
+  TRANSCRIPT_NOTE,
+} from '../src/voice.js';
 import type { Provider } from '../src/types.js';
 import { fixture, settle } from './helpers.js';
 
@@ -45,7 +52,13 @@ function setup(
     ]),
     'm',
   );
-  f.config.voice = { enabled: true, python: process.execPath, asrDir: 'asr', script };
+  f.config.voice = {
+    enabled: true,
+    python: process.execPath,
+    asrDir: 'asr',
+    script,
+    speak: { enabled: false, voice: 'Toby' },
+  };
   const calls = () =>
     fs.existsSync(audio + '.calls') ? fs.readFileSync(audio + '.calls', 'utf8').length : 0;
   return { f, audio, calls };
@@ -57,7 +70,12 @@ test('voice notes are off by default and audio is recognized by type, then by ex
     discord: { ownerIds: ['123456'], channelIds: ['987654'], guildId: '555555' },
     accounts: [{ id: 'a', provider: 'claude', home: '/tmp/a' }],
   });
-  assert.deepEqual(minimal.voice, { enabled: false, python: 'python3', asrDir: 'asr' });
+  assert.deepEqual(minimal.voice, {
+    enabled: false,
+    python: 'python3',
+    asrDir: 'asr',
+    speak: { enabled: false, voice: 'Toby' },
+  });
   const a = (name: string, contentType?: string) => ({ name, url: '', size: 1, contentType });
   assert.ok(isVoice(a('voice-message.ogg', 'audio/ogg')));
   assert.ok(isVoice(a('x.bin', 'audio/mpeg')));
@@ -103,6 +121,23 @@ test('a voice note gets its transcript once, with word lists from home and works
   );
   assert.equal(calls(), 1);
   assert.ok(fs.existsSync(audio));
+});
+
+test('with spoken replies on, the transcript note asks for send_voice too', async (t) => {
+  const { f } = setup(t, 'ok');
+  f.config.voice.speak.enabled = true;
+  const messages = f.store.claim(f.session.id)!.messages;
+  await transcribeVoiceNotes(
+    f.store,
+    messages,
+    f.config.voice,
+    f.session.workspace,
+    new AbortController().signal,
+  );
+  assert.equal(
+    JSON.parse(messages[0]!.attachments)[0].transcriptNote,
+    TRANSCRIPT_NOTE + ' ' + SPEAK_NOTE,
+  );
 });
 
 test('a failed transcription keeps the message and records why', async (t) => {
@@ -198,4 +233,55 @@ test('with voice notes off the transcriber never runs', async (t) => {
   engine.tick();
   await settle(engine);
   assert.equal(calls(), 0);
+});
+
+// Stands in for scripts/speak.py: the text on stdin picks the behavior.
+const FAKE_SPEAKER = `import fs from 'node:fs';
+const args = process.argv.slice(2);
+const out = args[args.indexOf('--out') + 1];
+const text = fs.readFileSync(0, 'utf8');
+if (text === 'fail') { console.error('loading model\\nno module named ptts'); process.exit(1); }
+if (text === 'garbage') { console.log('not json'); process.exit(0); }
+fs.writeFileSync(out, 'ogg');
+console.log(JSON.stringify({ path: out, duration_secs: 1.5, waveform: 'AAEC', synth_s: 0.1, args, text }));
+`;
+
+function speaker(t: any) {
+  const f = fixture(t);
+  const script = path.join(f.home, 'fake-speaker.mjs');
+  fs.writeFileSync(script, FAKE_SPEAKER);
+  const out = path.join(f.home, 'reply.ogg');
+  return { f, script, out };
+}
+
+test('the speaker writes the clip and returns its duration and waveform', async (t) => {
+  const { f, script, out } = speaker(t);
+  const spoken = await runSpeaker('hello there', {
+    python: process.execPath,
+    script,
+    asrDir: path.join(f.home, 'asr'),
+    voice: 'Toby',
+    out,
+  });
+  assert.deepEqual(spoken, { ok: true, durationS: 1.5, waveform: 'AAEC' });
+  assert.equal(fs.readFileSync(out, 'utf8'), 'ogg');
+});
+
+test('a failing, garbled or missing speaker is reported, not thrown', async (t) => {
+  const { f, script, out } = speaker(t);
+  const options = { python: process.execPath, script, asrDir: 'asr', voice: 'Toby', out };
+  assert.deepEqual(await runSpeaker('fail', options), {
+    ok: false,
+    reason: 'no module named ptts',
+  });
+  assert.deepEqual(await runSpeaker('garbage', options), {
+    ok: false,
+    reason: 'unparseable speaker output',
+  });
+  const missing = await runSpeaker('hello', {
+    ...options,
+    script: path.join(f.home, 'missing.py'),
+  });
+  assert.equal(missing.ok, false);
+  assert.match((missing as { reason: string }).reason, /script missing/);
 });

@@ -1,5 +1,6 @@
 import { requestMemoryReview, memoryReviewKey, reviewCoverage } from './memory-review.js';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -30,6 +31,7 @@ import { hostTimeZone } from './context.js';
 import { readableTimes, inputTime, timeInput } from './tool-times.js';
 import { spoolFile } from './attachments.js';
 import { keyPlaces, sendFileRefusal } from './worker-sandbox.js';
+import { runSpeaker, voicePaths } from './voice.js';
 import { normalizeMessageText, stripQuietMarker } from './message-text.js';
 import type { Run } from './types.js';
 import { addWatch, listWatches, cancelWatch, watchSpecSchema } from './watches.js';
@@ -359,6 +361,60 @@ export function registerCoreTools(register: RegisterFn, ctx: CoreToolContext): v
         }
       },
     );
+    if (config.voice.speak.enabled)
+      register(
+        'send_voice',
+        {
+          description:
+            'Send a spoken Discord voice message, made on this machine by a small text-to-speech model. Use it when the latest human message was a voice note (an attachment with a transcript) or they ask to hear the answer, together with the normal text reply via send_message, never instead of it. Write the text for listening: under a minute (about 150 words), plain sentences, no symbols, paths, code, tables, links or list marks, numbers and units in words where that reads better. Takes 5 to 20 seconds.',
+          inputSchema: {
+            text: z.string().min(1).max(1500),
+            key: z.string().min(1),
+          },
+        },
+        async ({ text, key }) => {
+          const stableKey = `${deliveryScope()}:voice:${key}`;
+          // Synthesis is not byte-deterministic, so a retry must not synthesize again.
+          const existing = store.get<{ id: string }>(
+            'SELECT id FROM outbox WHERE dedupe_key=?',
+            stableKey,
+          );
+          if (existing) return result({ id: existing.id, queued: true });
+          const paths = voicePaths(store.home, config.voice);
+          const out = path.join(os.tmpdir(), `clawstrum-voice-${randomUUID()}.ogg`);
+          try {
+            const spoken = await runSpeaker(text.trim(), {
+              python: paths.python,
+              script: paths.speaker,
+              asrDir: paths.asrDir,
+              voice: config.voice.speak.voice,
+              out,
+            });
+            if (!spoken.ok) throw new Error(`Speech synthesis failed: ${spoken.reason}`);
+            const file = spoolFile(store, out, config.runtime.attachmentMaxBytes);
+            try {
+              const id = store.outbox(sessionId, '', {
+                runId,
+                file,
+                key: stableKey,
+                voice: { durationS: spoken.durationS, waveform: spoken.waveform },
+              });
+              const retained = store.get<{ file_path: string }>(
+                'SELECT file_path FROM outbox WHERE id=?',
+                id,
+              )!.file_path;
+              if (retained !== file) fs.rmSync(file, { force: true });
+              store.event(sessionId, runId ?? null, 'voice_reply', text);
+              return result({ id, queued: true, durationS: spoken.durationS });
+            } catch (error) {
+              fs.rmSync(file, { force: true });
+              throw error;
+            }
+          } finally {
+            fs.rmSync(out, { force: true });
+          }
+        },
+      );
     register(
       'checkpoint',
       {

@@ -24,6 +24,7 @@
     "scripts/worker-sandbox.sh",
     "scripts/worker-sandbox-noslurm.sh",
     "scripts/transcribe.py",
+    "scripts/speak.py",
     "scripts/install-voice.sh",
     "docs/architecture.md",
     "docs/instructions.md",

@@ -233,6 +233,15 @@ const schema = z
         python: z.string().min(1).default('python3'),
         asrDir: z.string().min(1).default('asr'),
         script: z.string().min(1).optional(),
+        // Spoken replies (send_voice tool), Phonon 31m on the same host; shares python and asrDir.
+        speak: z
+          .object({
+            enabled: z.boolean().default(false),
+            voice: z.string().min(1).default('Toby'),
+            script: z.string().min(1).optional(),
+          })
+          .strict()
+          .prefault({}),
       })
       .strict()
       .prefault({}),

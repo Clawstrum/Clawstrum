@@ -459,6 +459,7 @@ export class Store {
       final?: boolean;
       origin?: 'agent' | 'notice' | 'worker' | 'provider';
       noticeThread?: NoticeThread;
+      voice?: { durationS: number; waveform: string };
     } = {},
   ): string {
     if (!content.trim() && !options.file) throw new Error('A message needs text or a file');
@@ -531,6 +532,12 @@ export class Store {
           'INSERT INTO metadata(key,value) VALUES(?,?)',
           `outbox-thread:${id}`,
           JSON.stringify(options.noticeThread),
+        );
+      if (!existing && options.voice)
+        this.exec(
+          'INSERT INTO metadata(key,value) VALUES(?,?)',
+          `outbox-voice:${id}`,
+          JSON.stringify(options.voice),
         );
       if (!existing && run) {
         const latest = (JSON.parse(run.message_ids) as string[]).at(-1);
@@ -691,6 +698,14 @@ export class Store {
       `outbox-thread:${id}`,
     );
     return row ? (JSON.parse(row.value) as NoticeThread) : undefined;
+  }
+
+  outboxVoice(id: string): { durationS: number; waveform: string } | undefined {
+    const row = this.get<{ value: string }>(
+      'SELECT value FROM metadata WHERE key=?',
+      `outbox-voice:${id}`,
+    );
+    return row ? (JSON.parse(row.value) as { durationS: number; waveform: string }) : undefined;
   }
 
   /** Backfill and out-of-order gateway delivery must not move the notice anchor backwards. */

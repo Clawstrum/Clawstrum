@@ -2,6 +2,7 @@ import {
   Client,
   Events,
   GatewayIntentBits,
+  MessageFlags,
   Partials,
   ChannelType,
   RESTJSONErrorCodes,
@@ -233,7 +234,8 @@ export function splitMessage(text: string, limit = 1900): string[] {
 }
 export type DeliveryPayload = {
   content: string;
-  files: Array<{ attachment: string | Buffer; name: string }>;
+  files: Array<{ attachment: string | Buffer; name: string; waveform?: string; duration?: number }>;
+  flags?: MessageFlags.IsVoiceMessage;
   nonce: string;
   enforceNonce: true;
   allowedMentions: { parse: never[] };
@@ -241,7 +243,30 @@ export type DeliveryPayload = {
 /** One payload per Discord message. Only the first carries the origin label and only the last
  * carries an explicitly attached file, so a caption still reads before what it describes.
  */
-export function deliveryPayloads(row: Outbound, plainDashes = false): DeliveryPayload[] {
+export function deliveryPayloads(
+  row: Outbound,
+  plainDashes = false,
+  voice?: { durationS: number; waveform: string },
+): DeliveryPayload[] {
+  // Discord rejects text on a voice message, so it goes out alone, without the origin label.
+  if (voice && row.file_path)
+    return [
+      {
+        content: '',
+        files: [
+          {
+            attachment: row.file_path,
+            name: 'voice-message.ogg',
+            waveform: voice.waveform,
+            duration: voice.durationS,
+          },
+        ],
+        flags: MessageFlags.IsVoiceMessage,
+        nonce: createHash('sha256').update(row.id).digest('hex').slice(0, 24),
+        enforceNonce: true,
+        allowedMentions: { parse: [] },
+      },
+    ];
   const labels = {
     notice: 'Clawstrum notice',
     worker: 'Research subagent',
@@ -283,7 +308,10 @@ export async function sendDelivery(
   const progress = store.transaction(() => {
     const old = store.get<{ value: string }>('SELECT value FROM metadata WHERE key=?', key);
     if (old) return JSON.parse(old.value) as Progress;
-    const initial: Progress = { payloads: deliveryPayloads(row, plainDashes), remoteIds: [] };
+    const initial: Progress = {
+      payloads: deliveryPayloads(row, plainDashes, store.outboxVoice(row.id)),
+      remoteIds: [],
+    };
     store.exec('INSERT INTO metadata(key,value) VALUES(?,?)', key, JSON.stringify(initial));
     return initial;
   });

@@ -1,7 +1,9 @@
 #!/bin/bash
 # Installs the voice-note transcriber used by src/voice.ts into ASR_DIR (first argument, default
 # $CLAWSTRUM_HOME/asr): sherpa-onnx + PyAV under py/, Parakeet TDT 0.6b v2 int8 (~630 MB) under models/, a BPE
-# vocabulary for boost lists, and Whisper's vocabulary (only used to tell rare words from common ones).
+# vocabulary for boost lists, and Whisper's vocabulary (only used to tell rare words from common ones). Also installs
+# Phonon 31m (ptts, ~120 MB with one voice, cached under hf/) for spoken replies; VOICE picks the voice to prefetch
+# (default Toby).
 # PYTHON picks the interpreter (default python3); it must be the one named in config.json voice.python.
 # Safe to re-run.
 set -euo pipefail
@@ -11,7 +13,7 @@ M=sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8
 mkdir -p "$ASR_DIR/models"
 cd "$ASR_DIR"
 
-"$PY" -m pip install --quiet --upgrade --target ./py 'sherpa-onnx==1.13.8' 'av>=12' numpy
+"$PY" -m pip install --quiet --upgrade --target ./py 'sherpa-onnx==1.13.8' 'av>=12' numpy 'ptts==0.7.1'
 
 if [ ! -f "models/$M/encoder.int8.onnx" ]; then
   curl -sSfL -o "models/$M.tar.bz2" "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$M.tar.bz2"
@@ -26,3 +28,6 @@ if [ ! -s whisper-vocab.txt ]; then
     "$PY" -c 'import json,sys; v=json.load(sys.stdin)["model"]["vocab"]; print("\n".join(k[1:] for k in v if k.startswith("Ġ") and len(k)>2))' > whisper-vocab.txt
 fi
 echo "voice transcriber ready in $ASR_DIR"
+
+# Older x86 CPUs without AVX2 crash on importing ptts; that must not break the voice-note install.
+if HF_HOME="$ASR_DIR/hf" "$PY" -c 'import sys; sys.path.insert(0, "py"); import ptts; ptts.TTS(lang="en").synth("ready", voice=sys.argv[1])' "${VOICE:-Toby}"; then echo "spoken replies ready (voice ${VOICE:-Toby})"; else echo "spoken replies unavailable on this machine; voice notes still work" >&2; fi

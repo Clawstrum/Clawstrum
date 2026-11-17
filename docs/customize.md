@@ -16,6 +16,7 @@ You can make every change below by hand, or ask the agent in any channel: "add m
 | Routing and limits               | `H/config.json`                                                         | After a restart                              |
 | Clawstrum's own code             | `src/` in a source checkout, then `clawstrum apply`                     | After the restart `apply` requests           |
 | Voice notes to text              | `voice` in `H/config.json`, names in `voice-words.txt`                  | After a restart; word lists at the next note |
+| Spoken replies                   | `voice.speak` in `H/config.json`                                        | After a restart                              |
 | Working alone while you are away | `workAlone` in `H/config.json`                                          | After a restart                              |
 | Worker shell sandbox             | `sandbox` in `H/config.json`                                            | After a restart                              |
 | Self-review schedule             | `review` in `H/config.json`, set by `clawstrum review schedule`         | After a restart                              |
@@ -80,6 +81,18 @@ Then add `"voice": { "enabled": true, "python": "python3" }` to `config.json` an
 Put names and jargon one per line in `H/voice-words.txt` (every channel) or `W/voice-words.txt` (one channel). Rare words that appear three or more times in `AGENTS.md` are added automatically. For a name that keeps coming out wrong, add a line such as `Jeff -> Jev`, and the transcript reads `Jeff [Jev?]`. The agent is asked to add each correction it makes.
 
 Notes are transcribed one at a time on up to four cores, in about 5 s plus the note's length. They compete with the agents for CPU. If transcription fails, the agent gets the message unchanged with the reason.
+
+## Spoken replies
+
+Off by default. When on, the agent gets a `send_voice` tool: when you send a voice note or ask to hear the answer, it also sends a short spoken version as a Discord voice message, besides the text reply. The clip is made on the host by Phonon 31m, a small open text-to-speech model from Gradium (English, Apache 2.0). Nothing goes to an outside service.
+
+```sh
+PYTHON=python3 scripts/install-voice.sh   # the same installer, ~120 MB more; VOICE=Name prefetches another voice
+```
+
+Then add `"voice": { "enabled": true, "python": "python3", "speak": { "enabled": true, "voice": "Toby" } }` to `config.json` and restart. `voice` is a name from Phonon's catalog (`voices.jsonl` in the Hugging Face repo `gradium/phonon-voices`, 37 English voices); a name not downloaded yet is fetched on first use. `speak.script` replaces the bundled speaker.
+
+Speech is made about 3 times faster than real time on one core (a 30 s reply took about 10 s on a cluster login node), using up to four cores like the transcriber. On x86 the model needs a CPU with AVX2; without it the installer says so and voice notes still work.
 
 ## Working alone
 

@@ -6,7 +6,8 @@ import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { Store } from '../src/store.js';
-import { saveConfig, readConfig } from '../src/config.js';
+import { saveConfig, readConfig, configSchema } from '../src/config.js';
+import { listToolDescriptors } from '../src/dashboard.js';
 import { localStamp } from '../src/context.js';
 
 // A zone unlike any host's, with a half-hour offset, so a result in host time or UTC fails.
@@ -272,4 +273,19 @@ test('MCP tools operate through a real stdio process and persist files, checkpoi
     store.close();
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+test('send_voice is offered to the lead only when spoken replies are on, never to a worker', () => {
+  const config = (enabled: boolean) =>
+    configSchema.parse({
+      version: 1,
+      discord: { ownerIds: ['123456'] },
+      accounts: [{ id: 'a', provider: 'codex', home: 'accounts/a' }],
+      voice: { speak: { enabled } },
+    });
+  const has = (enabled: boolean, worker: boolean) =>
+    listToolDescriptors(config(enabled), worker).some((t) => t.name === 'send_voice');
+  assert.equal(has(true, false), true);
+  assert.equal(has(false, false), false);
+  assert.equal(has(true, true), false);
 });
