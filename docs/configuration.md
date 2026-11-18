@@ -141,7 +141,7 @@ See [memory](memory-lifecycle.md) for what these do. Models are per provider (`c
 
 Old `research.consolidator.enabled`, `models` and `effort` values still apply unless `runtime.consolidation` sets them.
 
-## Voice notes
+## Voice notes and spoken replies
 
 | Field           | Default   | Meaning                                                   |
 | --------------- | --------- | --------------------------------------------------------- |
@@ -150,7 +150,13 @@ Old `research.consolidator.enabled`, `models` and `effort` values still apply un
 | `voice.asrDir`  | `asr`     | Directory with the speech model                           |
 | `voice.script`  | unset     | Transcription script. Unset uses `scripts/transcribe.py`  |
 
-`scripts/install-voice.sh` installs the model. See [voice notes](customize.md#voice-notes).
+| Field                 | Default | Meaning                                                              |
+| --------------------- | ------- | -------------------------------------------------------------------- |
+| `voice.speak.enabled` | `false` | Give the agent the `send_voice` tool: a spoken Discord voice message |
+| `voice.speak.voice`   | `Toby`  | Voice name from Phonon's catalog                                     |
+| `voice.speak.script`  | unset   | Speaker script. Unset uses `scripts/speak.py`                        |
+
+Spoken replies use `voice.python` and `voice.asrDir` too. `scripts/install-voice.sh` installs both models. See [voice notes](customize.md#voice-notes) and [spoken replies](customize.md#spoken-replies).
 
 ## Working alone
 

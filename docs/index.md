@@ -22,14 +22,14 @@
 
 ## Customizing
 
-| Guide                                 | Covers                                                                                            |
-| ------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| [Customizing](customize.md)           | Instructions, skills, tool servers, hooks, code, sandbox, voice notes, working alone, self-review |
-| [Configuration](configuration.md)     | `config.json` fields, defaults and limits                                                         |
-| [CLI](cli.md)                         | `clawstrum` commands                                                                              |
-| [Instructions](instructions.md)       | `AGENTS.md` files, the base prompt, imports, live refresh                                         |
-| [Hooks and gates](hooks-and-gates.md) | Validation modes, tool-call checks, outgoing reply review                                         |
-| [Jev decisions](jev.md)               | The optional decision service, or a chat model on OpenRouter in its place                         |
+| Guide                                 | Covers                                                                                                               |
+| ------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| [Customizing](customize.md)           | Instructions, skills, tool servers, hooks, code, sandbox, voice notes and spoken replies, working alone, self-review |
+| [Configuration](configuration.md)     | `config.json` fields, defaults and limits                                                                            |
+| [CLI](cli.md)                         | `clawstrum` commands                                                                                                 |
+| [Instructions](instructions.md)       | `AGENTS.md` files, the base prompt, imports, live refresh                                                            |
+| [Hooks and gates](hooks-and-gates.md) | Validation modes, tool-call checks, outgoing reply review                                                            |
+| [Jev decisions](jev.md)               | The optional decision service, or a chat model on OpenRouter in its place                                            |
 
 ## Internals
 

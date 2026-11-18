@@ -40,7 +40,7 @@ To install without an agent, see [setup](docs/setup.md).
 
 ## First conversation
 
-Open the `main` channel. The agent writes first and asks about your field, your projects and how you like answers. Each project gets its own channel. It also offers voice notes and a few optional keys, and saves nothing until you agree. Later, `main` is where you tell the agent what to change about itself.
+Open the `main` channel. The agent writes first and asks about your field, your projects and how you like answers. Each project gets its own channel. It also offers voice (notes in, spoken replies out) and a few optional keys, and saves nothing until you agree. Later, `main` is where you tell the agent what to change about itself.
 
 ## Features
 

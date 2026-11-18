@@ -7,8 +7,8 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { Store } from '../src/store.js';
 import { saveConfig, readConfig, configSchema } from '../src/config.js';
-import { listToolDescriptors } from '../src/dashboard.js';
 import { localStamp } from '../src/context.js';
+import { listToolDescriptors } from '../src/dashboard.js';
 
 // A zone unlike any host's, with a half-hour offset, so a result in host time or UTC fails.
 const ZONE = 'Asia/Kolkata';
