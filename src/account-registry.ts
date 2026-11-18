@@ -5,7 +5,7 @@ import { writePrivate } from './files.js';
 import { registryAccountSchema, validateAccounts, type RegistryAccount } from './account-schema.js';
 
 /**
- * The private account registry, runtime/accounts.json in the state directory. When it exists its
+ * The private account registry, accounts.json in the state directory. When it exists its
  * accounts are the account list and config.json `accounts` is ignored; without it nothing changes.
  * It may hold a Claude OAuth token per account. A token is kept only in the in-process map below,
  * never on the Account objects that are logged, stored with delegations, rendered or put in prompts.

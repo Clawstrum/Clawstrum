@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { HookCallback, HookCallbackMatcher } from '@anthropic-ai/claude-agent-sdk';
+import { REGISTRY_FILE } from './account-registry.js';
 import { mergeHooks } from './compaction.js';
 import { expandPath } from './config.js';
 import { printsSecret } from './research/secrets.js';
@@ -115,7 +116,7 @@ const HOME_KEEP = new Set([
   '.venvs',
   '.gitconfig',
 ]);
-const STATE_KEYS = new Set(['.env', 'config.json', 'accounts', 'runtime']);
+const STATE_KEYS = new Set(['.env', 'config.json', 'accounts', REGISTRY_FILE, 'runtime']);
 const STATE_HIDDEN = new Set([...STATE_KEYS, 'transcripts', 'history', 'reviews', 'diagnostics']);
 const DATABASE = /^(clawstrum|memory-lock)\.db(-.*)?$/;
 

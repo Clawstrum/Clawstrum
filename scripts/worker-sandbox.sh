@@ -85,11 +85,11 @@ for e in /*; do
 done
 a+=(--dev /dev --proc /proc --bind /tmp /tmp)
 
-# Entries of the state and database directories that stay hidden: keys and logins (runtime/accounts.json holds
-# account tokens), history, diagnostics and the database.
+# Entries of the state and database directories that stay hidden: keys and logins (accounts.json holds account
+# tokens), history, diagnostics and the database.
 hidden_entry() {
   case "$1" in
-    .env | config.json | accounts | runtime | transcripts | history | reviews | diagnostics) return 0 ;;
+    .env | config.json | accounts | accounts.json | runtime | transcripts | history | reviews | diagnostics) return 0 ;;
     clawstrum.db | clawstrum.db-* | memory-lock.db | memory-lock.db-*) return 0 ;;
   esac
   return 1

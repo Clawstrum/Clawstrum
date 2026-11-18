@@ -17,6 +17,7 @@ import {
 } from '../src/worker-sandbox.js';
 import type { ProviderRequest } from '../src/types.js';
 import { fixture } from './helpers.js';
+import { registryPath } from '../src/account-registry.js';
 import { createClaudeProvider } from '../src/providers.js';
 import { codexWorkerSandbox } from '../src/worker-sandbox.js';
 
@@ -259,6 +260,21 @@ test('Claude provider wraps subagent Bash after the research hooks and leaves th
   );
 });
 
+test('the account registry is refused to workers and to send_file', async (t) => {
+  const f = fixture(t);
+  const file = registryPath(f.home);
+  const places = keyPlaces(
+    f.home,
+    f.session.workspace,
+    f.config.accounts.map((a) => a.home),
+  );
+  assert.match(sendFileRefusal(file, places) ?? '', /does not attach/);
+  assert.ok(keyPathReason(file, sandboxContext(request(f))!));
+  const out = await call(hook(request(f)), 'Read', { file_path: file });
+  assert.equal(out.hookSpecificOutput.permissionDecision, 'deny');
+  assert.match(out.hookSpecificOutput.permissionDecisionReason, /ask the lead/);
+});
+
 test('Codex subagents get workspace-write with the worker directory, /tmp and configured roots', (t) => {
   const f = fixture(t);
   const codex = f.config.accounts.find((a) => a.provider === 'codex')!;
@@ -301,6 +317,7 @@ test('bwrap sandbox confines writes, env, SLURM, network and state', { skip: noB
   fs.writeFileSync(path.join(mhome, 'config.json'), '{"secret":1}');
   fs.writeFileSync(path.join(mhome, 'AGENTS.md'), 'notes');
   fs.writeFileSync(path.join(mhome, 'clawstrum.db'), 'chat');
+  fs.writeFileSync(registryPath(mhome), '{"token":"x"}');
   const slurm = path.join(root, 'bin');
   fs.mkdirSync(slurm);
   fs.writeFileSync(path.join(slurm, 'sbatch'), '#!/bin/bash\necho submitted\n', { mode: 0o755 });
@@ -318,7 +335,7 @@ test('bwrap sandbox confines writes, env, SLURM, network and state', { skip: noB
     `echo a > /tmp/${path.basename(root)}-t && rm /tmp/${path.basename(root)}-t && echo b > f && cat f; ` +
       `LC_ALL=C touch ${outside}/x 2>&1 | grep -q 'Read-only file system' && echo ro; echo "\${FOO_TOKEN:-gone}"; ` +
       `cat ${mhome}/config.json 2>/dev/null || echo hidden; cat ${mhome}/AGENTS.md; echo; ` +
-      `cat ${mhome}/clawstrum.db 2>/dev/null || echo nodb; ls -A /run/munge /run/user/$(id -u) 2>/dev/null | grep -v : | grep . || echo norun`,
+      `cat ${mhome}/clawstrum.db 2>/dev/null || echo nodb; cat ${registryPath(mhome)} 2>/dev/null || echo noregistry; ls -A /run/munge /run/user/$(id -u) 2>/dev/null | grep -v : | grep . || echo norun`,
   );
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(r.stdout.trim().split('\n'), [
@@ -328,6 +345,7 @@ test('bwrap sandbox confines writes, env, SLURM, network and state', { skip: noB
     'hidden',
     'notes',
     'nodb',
+    'noregistry',
     'norun',
   ]);
   assert.equal(fs.existsSync(path.join(outside, 'x')), false);
