@@ -318,10 +318,28 @@ export async function sendDelivery(
   for (let i = progress.remoteIds.length; i < progress.payloads.length; i++) {
     // Apply at the final boundary too: tools and already-spooled replies bypass provider-result
     // handling. Keep frozen chunk indexes/nonces intact when skipping a marker-only chunk.
-    const payload = progress.payloads[i]!;
+    let payload = progress.payloads[i]!;
     const content = stripQuietMarker(payload.content);
-    const sent =
-      content.trim() || payload.files.length ? await send({ ...payload, content }) : undefined;
+    let sent: { id: string } | undefined;
+    try {
+      sent =
+        content.trim() || payload.files.length ? await send({ ...payload, content }) : undefined;
+    } catch (error) {
+      if (!payload.flags || !permanentDeliveryError(error)) throw error;
+      // Discord refused the voice message (audio type, permission): post the clip once as a plain file. The
+      // fallback is persisted before sending, so a restart resumes it and never retries the voice message.
+      const { attachment, name } = payload.files[0]!;
+      payload = {
+        content: '',
+        files: [{ attachment, name }],
+        nonce: createHash('sha256').update(`${row.id}#file`).digest('hex').slice(0, 24),
+        enforceNonce: true,
+        allowedMentions: { parse: [] },
+      };
+      progress.payloads[i] = payload;
+      store.exec('UPDATE metadata SET value=? WHERE key=?', JSON.stringify(progress), key);
+      sent = await send(payload);
+    }
     // The receipt must describe the text actually sent, including for old spools.
     // Keep the original nonce/index and leave already-acknowledged chunks untouched.
     progress.payloads[i] = { ...payload, content };

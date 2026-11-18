@@ -126,6 +126,10 @@ export type SpeakResult =
   | { ok: true; durationS: number; waveform: string }
   | { ok: false; reason: string };
 
+// One clip at a time per process, in its own queue so a long transcription never holds a reply past the tool timeout.
+let speakQueue: Promise<unknown> = Promise.resolve();
+
+/** timeoutMs (default 50 s, under Codex's 60 s tool timeout) counts from the call, including any wait in the queue. */
 export function runSpeaker(
   text: string,
   options: {
@@ -140,7 +144,25 @@ export function runSpeaker(
 ): Promise<SpeakResult> {
   if (!fs.existsSync(options.script))
     return Promise.resolve({ ok: false, reason: `speaker script missing: ${options.script}` });
-  const timeout = options.timeoutMs ?? 120_000;
+  const timeout = options.timeoutMs ?? 50_000;
+  const deadline = Date.now() + timeout;
+  const task = () => speak(text, options, timeout, deadline - Date.now());
+  const next = speakQueue.then(task, task);
+  speakQueue = next.catch(() => undefined);
+  return next;
+}
+
+function speak(
+  text: string,
+  options: Parameters<typeof runSpeaker>[1],
+  timeout: number,
+  left: number,
+): Promise<SpeakResult> {
+  if (left <= 0)
+    return Promise.resolve({
+      ok: false,
+      reason: `timed out after ${Math.round(timeout / 1000)} s waiting for another clip`,
+    });
   const env: NodeJS.ProcessEnv = {};
   for (const k of ['PATH', 'HOME', 'LANG', 'TMPDIR'] as const)
     if (process.env[k] !== undefined) env[k] = process.env[k];
@@ -157,7 +179,7 @@ export function runSpeaker(
     const child = execFile(
       options.python,
       args,
-      { timeout, maxBuffer: 8 * 1024 * 1024, env, signal: options.signal },
+      { timeout: left, maxBuffer: 8 * 1024 * 1024, env, signal: options.signal },
       (error, stdout, stderr) => {
         if (error) {
           const e = error as NodeJS.ErrnoException & { killed?: boolean };

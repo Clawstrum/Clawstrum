@@ -13,7 +13,7 @@ M=sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8
 mkdir -p "$ASR_DIR/models"
 cd "$ASR_DIR"
 
-"$PY" -m pip install --quiet --upgrade --target ./py 'sherpa-onnx==1.13.8' 'av>=12' numpy 'ptts==0.7.1'
+"$PY" -m pip install --quiet --upgrade --target ./py 'sherpa-onnx==1.13.8' 'av>=12' numpy
 
 if [ ! -f "models/$M/encoder.int8.onnx" ]; then
   curl -sSfL -o "models/$M.tar.bz2" "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$M.tar.bz2"
@@ -29,5 +29,10 @@ if [ ! -s whisper-vocab.txt ]; then
 fi
 echo "voice transcriber ready in $ASR_DIR"
 
-# Older x86 CPUs without AVX2 crash on importing ptts; that must not break the voice-note install.
-if HF_HOME="$ASR_DIR/hf" "$PY" -c 'import sys; sys.path.insert(0, "py"); import ptts; ptts.TTS(lang="en").synth("ready", voice=sys.argv[1])' "${VOICE:-Toby}"; then echo "spoken replies ready (voice ${VOICE:-Toby})"; else echo "spoken replies unavailable on this machine; voice notes still work" >&2; fi
+# ptts needs Python 3.9 or newer, and older x86 CPUs without AVX2 crash on importing it; neither may break the
+# voice-note install above.
+if "$PY" -m pip install --quiet --upgrade --target ./py 'ptts==0.7.1'; then
+  if HF_HOME="$ASR_DIR/hf" "$PY" -c 'import sys; sys.path.insert(0, "py"); import ptts; ptts.TTS(lang="en").synth("ready", voice=sys.argv[1])' "${VOICE:-Toby}"; then echo "spoken replies ready (voice ${VOICE:-Toby})"; else echo "spoken replies unavailable on this machine; voice notes still work" >&2; fi
+else
+  echo "spoken replies unavailable on this machine; voice notes still work" >&2
+fi

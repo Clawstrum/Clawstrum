@@ -44,3 +44,57 @@ test('the outbox keeps voice metadata for a new row and delivery uses it', async
   assert.equal(sent[0]!.flags, 8192);
   assert.equal(sent[0]!.files[0]!.duration, 3.25);
 });
+
+test('a rejected voice message goes out once as a plain audio file, also after a restart', async (t) => {
+  const f = fixture(t);
+  const clip = path.join(f.home, 'clip.ogg');
+  fs.writeFileSync(clip, 'ogg');
+  const id = f.store.outbox(f.session.id, '', {
+    file: clip,
+    key: 'voice-key',
+    voice: { durationS: 2, waveform: 'AQID' },
+  });
+  const row = f.store.get<Outbound>('SELECT * FROM outbox WHERE id=?', id)!;
+  const rejected = Object.assign(new Error('Invalid Form Body'), { status: 400 });
+  const sent: DeliveryPayload[] = [];
+  // The fallback itself fails transiently: the retry must resume it, not the voice message.
+  await assert.rejects(
+    sendDelivery(f.store, row, async (payload) => {
+      sent.push(payload);
+      throw payload.flags ? rejected : Object.assign(new Error('gateway'), { status: 502 });
+    }),
+  );
+  const remote = await sendDelivery(f.store, row, async (payload) => {
+    sent.push(payload);
+    return { id: 'remote' };
+  });
+  assert.equal(remote, 'remote');
+  assert.deepEqual(
+    sent.map((p) => p.flags),
+    [8192, undefined, undefined],
+  );
+  assert.deepEqual(sent[2]!.files, [{ attachment: clip, name: 'voice-message.ogg' }]);
+  assert.equal(sent[1]!.nonce, sent[2]!.nonce);
+  assert.notEqual(sent[0]!.nonce, sent[2]!.nonce);
+});
+
+test('a plain file rejected after the voice fallback fails the delivery', async (t) => {
+  const f = fixture(t);
+  const clip = path.join(f.home, 'clip.ogg');
+  fs.writeFileSync(clip, 'ogg');
+  const id = f.store.outbox(f.session.id, '', {
+    file: clip,
+    key: 'voice-key',
+    voice: { durationS: 2, waveform: 'AQID' },
+  });
+  const row = f.store.get<Outbound>('SELECT * FROM outbox WHERE id=?', id)!;
+  let calls = 0;
+  await assert.rejects(
+    sendDelivery(f.store, row, async () => {
+      calls++;
+      throw Object.assign(new Error('Missing Permissions'), { status: 403 });
+    }),
+    /Missing Permissions/,
+  );
+  assert.equal(calls, 2);
+});

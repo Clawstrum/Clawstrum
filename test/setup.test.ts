@@ -93,10 +93,10 @@ test('interactive setup writes config, token, and the agent name', async (t) => 
 });
 
 test('invite link carries the documented permission bits', () => {
-  assert.equal(INVITE_PERMISSIONS, 309237746768n);
+  assert.equal(INVITE_PERMISSIONS, 70677981924432n);
   assert.equal(
     inviteUrl(APP),
-    `https://discord.com/oauth2/authorize?client_id=${APP}&scope=bot+applications.commands&permissions=309237746768`,
+    `https://discord.com/oauth2/authorize?client_id=${APP}&scope=bot+applications.commands&permissions=70677981924432`,
   );
 });
 

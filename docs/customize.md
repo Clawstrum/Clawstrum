@@ -84,7 +84,7 @@ Notes are transcribed one at a time on up to four cores, in about 5 s plus the n
 
 ## Spoken replies
 
-Off by default. When on, the agent gets a `send_voice` tool: when you send a voice note or ask to hear the answer, it also sends a short spoken version as a Discord voice message, besides the text reply. The clip is made on the host by Phonon 31m, a small open text-to-speech model from Gradium (English, Apache 2.0). Nothing goes to an outside service.
+Off by default. When on, the agent gets a `send_voice` tool: when you send a voice note or ask to hear the answer, it also sends a short spoken version as a Discord voice message, besides the text reply. The clip is made on the host by Phonon 31m, a small open text-to-speech model from Gradium (English, Apache 2.0). Nothing goes to an outside service. Speaking back to voice notes needs `voice.enabled` too.
 
 ```sh
 PYTHON=python3 scripts/install-voice.sh   # the same installer, ~120 MB more; VOICE=Name prefetches another voice

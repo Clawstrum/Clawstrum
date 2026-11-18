@@ -156,7 +156,7 @@ Old `research.consolidator.enabled`, `models` and `effort` values still apply un
 | `voice.speak.voice`   | `Toby`  | Voice name from Phonon's catalog                                     |
 | `voice.speak.script`  | unset   | Speaker script. Unset uses `scripts/speak.py`                        |
 
-Spoken replies use `voice.python` and `voice.asrDir` too. `scripts/install-voice.sh` installs both models. See [voice notes](customize.md#voice-notes) and [spoken replies](customize.md#spoken-replies).
+Spoken replies use `voice.python` and `voice.asrDir` too. Speaking back to voice notes needs `voice.enabled` too. `scripts/install-voice.sh` installs both models. See [voice notes](customize.md#voice-notes) and [spoken replies](customize.md#spoken-replies).
 
 ## Working alone
 

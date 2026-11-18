@@ -72,6 +72,7 @@ const ATTACH_FILES = 1n << 15n;
 const READ_MESSAGE_HISTORY = 1n << 16n;
 const CREATE_PUBLIC_THREADS = 1n << 35n;
 const SEND_MESSAGES_IN_THREADS = 1n << 38n;
+const SEND_VOICE_MESSAGES = 1n << 46n;
 export const INVITE_PERMISSIONS =
   MANAGE_CHANNELS |
   VIEW_CHANNELS |
@@ -80,7 +81,8 @@ export const INVITE_PERMISSIONS =
   ATTACH_FILES |
   READ_MESSAGE_HISTORY |
   CREATE_PUBLIC_THREADS |
-  SEND_MESSAGES_IN_THREADS;
+  SEND_MESSAGES_IN_THREADS |
+  SEND_VOICE_MESSAGES;
 
 export function inviteUrl(applicationId: string): string {
   return `https://discord.com/oauth2/authorize?client_id=${applicationId}&scope=bot+applications.commands&permissions=${INVITE_PERMISSIONS}`;

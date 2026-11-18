@@ -289,3 +289,64 @@ test('send_voice is offered to the lead only when spoken replies are on, never t
   assert.equal(has(false, false), false);
   assert.equal(has(true, true), false);
 });
+
+test('send_voice reuses a key only for the same text and reports a failed delivery', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'clawstrum-mcp-'));
+  const speaker = path.join(home, 'fake-speaker.mjs');
+  fs.writeFileSync(
+    speaker,
+    `import fs from 'node:fs';
+const args = process.argv.slice(2);
+fs.writeFileSync(args[args.indexOf('--out') + 1], 'ogg');
+console.log(JSON.stringify({ duration_secs: 1.5, waveform: 'AAEC' }));
+`,
+  );
+  const store = new Store(home);
+  const session = store.ensureSession('123456');
+  saveConfig(home, {
+    version: 1,
+    discord: { ownerIds: ['123456'] },
+    accounts: [{ id: 'a', provider: 'codex', home: 'accounts/a' }],
+    voice: { python: process.execPath, speak: { enabled: true, script: speaker } },
+  });
+  store.enqueue({ id: 'm', sessionId: session.id, author: 'owner', content: 'Task' });
+  const run = store.claim(session.id)!.run;
+  store.exec('UPDATE runs SET config_json=? WHERE id=?', JSON.stringify(readConfig(home)), run.id);
+  const client = new Client({ name: 'clawstrum-test', version: '1' });
+  try {
+    await client.connect(
+      new StdioClientTransport({
+        command: process.execPath,
+        args: ['--import', 'tsx', path.resolve('src/cli.ts'), 'mcp'],
+        env: {
+          PATH: process.env.PATH!,
+          CLAWSTRUM_HOME: home,
+          CLAWSTRUM_SESSION: session.id,
+          CLAWSTRUM_RUN: run.id,
+        },
+        stderr: 'pipe',
+      }),
+    );
+    const speak = (text: string) =>
+      client.callTool({ name: 'send_voice', arguments: { text, key: 'v' } });
+    const first = await speak('Hello there');
+    assert.ok(!first.isError);
+    const row = store.get<any>('SELECT * FROM outbox WHERE id=?', json(first).id);
+    assert.equal(path.dirname(row.file_path), path.join(home, 'outgoing'));
+    assert.equal(fs.statSync(row.file_path).mode & 0o777, 0o600);
+    assert.deepEqual(fs.readdirSync(path.join(home, 'outgoing')), [path.basename(row.file_path)]);
+    assert.equal(json(await speak('Hello there')).id, row.id);
+    const changed = await speak('Something else');
+    assert.equal(changed.isError, true);
+    assert.match((changed.content as any)[0].text, /Output key conflict/);
+    store.exec("UPDATE outbox SET status='failed' WHERE id=?", row.id);
+    const failed = await speak('Hello there');
+    assert.equal(failed.isError, true);
+    assert.match((failed.content as any)[0].text, /Previous delivery failed/);
+    assert.equal(store.all('SELECT * FROM outbox').length, 1);
+  } finally {
+    await client.close();
+    store.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

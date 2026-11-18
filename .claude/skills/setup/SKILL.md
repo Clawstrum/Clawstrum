@@ -202,7 +202,7 @@ Never print or quote the token if it appears anywhere (it should not).
 
 ### 2d. Invite the bot
 
-Give the user `discord.inviteUrl` from the status output. Tell them: open it in a browser, choose their new server in the list, **Continue**, **Authorize**, solve the captcha if it shows one. The link asks for these permissions: Manage Channels (so the agent can make the main channel now and a channel per project later), View Channels, Send Messages, Add Reactions, Attach Files, Read Message History, Create Public Threads, Send Messages in Threads (listed in `src/setup.ts`, `INVITE_PERMISSIONS`). Do not remove any.
+Give the user `discord.inviteUrl` from the status output. Tell them: open it in a browser, choose their new server in the list, **Continue**, **Authorize**, solve the captcha if it shows one. The link asks for these permissions: Manage Channels (so the agent can make the main channel now and a channel per project later), View Channels, Send Messages, Add Reactions, Attach Files, Read Message History, Create Public Threads, Send Messages in Threads, Send Voice Messages (listed in `src/setup.ts`, `INVITE_PERMISSIONS`). Do not remove any.
 
 Check again:
 

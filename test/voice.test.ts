@@ -242,8 +242,11 @@ const out = args[args.indexOf('--out') + 1];
 const text = fs.readFileSync(0, 'utf8');
 if (text === 'fail') { console.error('loading model\\nno module named ptts'); process.exit(1); }
 if (text === 'garbage') { console.log('not json'); process.exit(0); }
-fs.writeFileSync(out, 'ogg');
-console.log(JSON.stringify({ path: out, duration_secs: 1.5, waveform: 'AAEC', synth_s: 0.1, args, text }));
+if (text === 'slow') setTimeout(() => {}, 60000);
+else {
+  fs.writeFileSync(out, 'ogg');
+  console.log(JSON.stringify({ path: out, duration_secs: 1.5, waveform: 'AAEC', synth_s: 0.1, args, text }));
+}
 `;
 
 function speaker(t: any) {
@@ -284,4 +287,21 @@ test('a failing, garbled or missing speaker is reported, not thrown', async (t) 
   });
   assert.equal(missing.ok, false);
   assert.match((missing as { reason: string }).reason, /script missing/);
+});
+
+test('a speaker that runs past its timeout is killed and reported', async (t) => {
+  const { script, out } = speaker(t);
+  const options = { python: process.execPath, script, asrDir: 'asr', voice: 'Toby', out };
+  const started = Date.now();
+  const slow = await runSpeaker('slow', { ...options, timeoutMs: 500 });
+  assert.deepEqual(slow, { ok: false, reason: 'timed out after 1 s' });
+  assert.ok(Date.now() - started < 10_000);
+  // Clips run one at a time, and the wait counts against the timeout of the next.
+  const [first, second] = await Promise.all([
+    runSpeaker('slow', { ...options, timeoutMs: 1000 }),
+    runSpeaker('hello', { ...options, timeoutMs: 500 }),
+  ]);
+  assert.equal(first.ok, false);
+  assert.deepEqual(second, { ok: false, reason: 'timed out after 1 s waiting for another clip' });
+  assert.equal(fs.existsSync(out), false);
 });

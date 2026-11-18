@@ -39,7 +39,7 @@ A coding agent guiding an install uses options that ask nothing:
 
 1. Create an application and bot in the [Discord Developer Portal](https://discord.com/developers/applications).
 2. On the Bot page, under Privileged Gateway Intents, turn on Message Content Intent. Without it `clawstrum start` fails with "disallowed intents".
-3. Install the bot in your server with the `bot` and `applications.commands` scopes. In the channels you use, give it View Channels, Send Messages, Create Public Threads, Send Messages in Threads, Read Message History, Attach Files and Add Reactions. Add Manage Channels so the agent can create its main channel and project channels. The Application ID on General Information is the OAuth2 Client ID, not the Public Key.
+3. Install the bot in your server with the `bot` and `applications.commands` scopes. In the channels you use, give it View Channels, Send Messages, Create Public Threads, Send Messages in Threads, Read Message History, Attach Files, Send Voice Messages and Add Reactions. Add Manage Channels so the agent can create its main channel and project channels. The Application ID on General Information is the OAuth2 Client ID, not the Public Key.
 4. Turn on Developer Mode (User Settings > Advanced > Developer Mode). Copy your user ID (right-click your name, or long-press on a phone), the server ID and the channel ID.
 5. Run `clawstrum init`, or the form below, then put the bot token in the generated `.env`. Reset Token on the Bot page shows a new token and stops any bot still using the old one.
 

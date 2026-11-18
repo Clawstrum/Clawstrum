@@ -459,7 +459,7 @@ export class Store {
       final?: boolean;
       origin?: 'agent' | 'notice' | 'worker' | 'provider';
       noticeThread?: NoticeThread;
-      voice?: { durationS: number; waveform: string };
+      voice?: { durationS: number; waveform: string; textHash?: string };
     } = {},
   ): string {
     if (!content.trim() && !options.file) throw new Error('A message needs text or a file');
@@ -700,12 +700,14 @@ export class Store {
     return row ? (JSON.parse(row.value) as NoticeThread) : undefined;
   }
 
-  outboxVoice(id: string): { durationS: number; waveform: string } | undefined {
+  outboxVoice(id: string): { durationS: number; waveform: string; textHash?: string } | undefined {
     const row = this.get<{ value: string }>(
       'SELECT value FROM metadata WHERE key=?',
       `outbox-voice:${id}`,
     );
-    return row ? (JSON.parse(row.value) as { durationS: number; waveform: string }) : undefined;
+    return row
+      ? (JSON.parse(row.value) as { durationS: number; waveform: string; textHash?: string })
+      : undefined;
   }
 
   /** Backfill and out-of-order gateway delivery must not move the notice anchor backwards. */

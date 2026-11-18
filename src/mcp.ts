@@ -1,6 +1,5 @@
 import { requestMemoryReview, memoryReviewKey, reviewCoverage } from './memory-review.js';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -374,44 +373,57 @@ export function registerCoreTools(register: RegisterFn, ctx: CoreToolContext): v
         },
         async ({ text, key }) => {
           const stableKey = `${deliveryScope()}:voice:${key}`;
-          // Synthesis is not byte-deterministic, so a retry must not synthesize again.
-          const existing = store.get<{ id: string }>(
-            'SELECT id FROM outbox WHERE dedupe_key=?',
+          const textHash = createHash('sha256').update(text.trim()).digest('hex');
+          // Synthesis is not byte-deterministic, so a retry must not synthesize again. Same checks as store.outbox.
+          const existing = store.get<{ id: string; session_id: string; status: string }>(
+            'SELECT id,session_id,status FROM outbox WHERE dedupe_key=?',
             stableKey,
           );
-          if (existing) return result({ id: existing.id, queued: true });
+          if (existing) {
+            const stored = store.outboxVoice(existing.id)?.textHash;
+            if (existing.session_id !== sessionId || (stored !== undefined && stored !== textHash))
+              throw new Error(
+                'Output key conflict: this key already belongs to different content. Use a new key for a new message.',
+              );
+            if (existing.status === 'failed')
+              throw new Error(
+                'Previous delivery failed. The operator can run clawstrum retry-delivery SESSION; do not report this as newly queued.',
+              );
+            return result({ id: existing.id, queued: true });
+          }
           const paths = voicePaths(store.home, config.voice);
-          const out = path.join(os.tmpdir(), `clawstrum-voice-${randomUUID()}.ogg`);
+          // Written straight into the private spool, which maintenance sweeps if the daemon dies mid-synthesis.
+          const dir = path.join(store.home, 'outgoing');
+          fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+          const file = path.join(dir, `${randomUUID()}-voice-message.ogg`);
           try {
             const spoken = await runSpeaker(text.trim(), {
               python: paths.python,
               script: paths.speaker,
               asrDir: paths.asrDir,
               voice: config.voice.speak.voice,
-              out,
+              out: file,
             });
             if (!spoken.ok) throw new Error(`Speech synthesis failed: ${spoken.reason}`);
-            const file = spoolFile(store, out, config.runtime.attachmentMaxBytes);
-            try {
-              const id = store.outbox(sessionId, '', {
-                runId,
-                file,
-                key: stableKey,
-                voice: { durationS: spoken.durationS, waveform: spoken.waveform },
-              });
-              const retained = store.get<{ file_path: string }>(
-                'SELECT file_path FROM outbox WHERE id=?',
-                id,
-              )!.file_path;
-              if (retained !== file) fs.rmSync(file, { force: true });
-              store.event(sessionId, runId ?? null, 'voice_reply', text);
-              return result({ id, queued: true, durationS: spoken.durationS });
-            } catch (error) {
-              fs.rmSync(file, { force: true });
-              throw error;
-            }
-          } finally {
-            fs.rmSync(out, { force: true });
+            fs.chmodSync(file, 0o600);
+            if (fs.statSync(file).size > config.runtime.attachmentMaxBytes)
+              throw new Error('File exceeds the configured Discord attachment size limit');
+            const id = store.outbox(sessionId, '', {
+              runId,
+              file,
+              key: stableKey,
+              voice: { durationS: spoken.durationS, waveform: spoken.waveform, textHash },
+            });
+            const retained = store.get<{ file_path: string }>(
+              'SELECT file_path FROM outbox WHERE id=?',
+              id,
+            )!.file_path;
+            if (retained !== file) fs.rmSync(file, { force: true });
+            store.event(sessionId, runId ?? null, 'voice_reply', text);
+            return result({ id, queued: true, durationS: spoken.durationS });
+          } catch (error) {
+            fs.rmSync(file, { force: true });
+            throw error;
           }
         },
       );
