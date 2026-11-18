@@ -47,6 +47,9 @@ def main():
     ap.add_argument('--out', required=True)
     ap.add_argument('--asr-dir', required=True)
     ap.add_argument('--voice', default='Toby')
+    # Phonon's duration_delta conditioner; negative is faster. -0.25 is about 15 % faster than 0 and stays
+    # word-perfect through Parakeet; past -0.5 the length stops shrinking.
+    ap.add_argument('--pace', type=float, default=-0.25)
     a = ap.parse_args()
     text = sys.stdin.read().strip()
     if not text:
@@ -60,7 +63,7 @@ def main():
     import ptts
 
     t0 = time.perf_counter()
-    tts = ptts.TTS(lang='en')
+    tts = ptts.TTS(lang='en', conditions={'duration_delta': a.pace})
     pcm = tts.synth(text, voice=a.voice)
     dur = len(pcm) / tts.sample_rate
     to_opus(pcm, tts.sample_rate, a.out)
