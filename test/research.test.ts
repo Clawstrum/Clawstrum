@@ -910,6 +910,25 @@ test('a job invisible to this account on the first check stops the watch and wak
   await monitor.poll(Date.now() + f.config.research.slurm.pollMs + 200);
   assert.equal(f.store.all('SELECT * FROM inbound').length, 1);
 });
+test('a failed squeue on the first check keeps the watch polling instead of calling the job invisible', async (t) => {
+  const f = enabled(t);
+  watchJob(f.store, f.session.id, f.config.research, '123');
+  const monitor = new ClusterMonitor(f.store, async (name) => {
+    if (name === 'squeue') throw new Error('slurm_load_jobs error: Connection reset by peer');
+    return '';
+  });
+  await monitor.poll(Date.now() + 100);
+  const after = f.store.get<any>('SELECT * FROM cluster_jobs');
+  assert.equal(after.status, 'watching');
+  assert.notEqual(after.next_check, null);
+  assert.doesNotMatch(after.error ?? '', /not visible/);
+  assert.equal(
+    after.error,
+    'Queue check failed and the job is absent from accounting; completion is unconfirmed',
+  );
+  for (const w of f.store.all<{ content: string }>('SELECT content FROM inbound'))
+    assert.doesNotMatch(w.content, /not visible/);
+});
 test('a job visible on the first check that later vanishes keeps polling with the old unconfirmed message', async (t) => {
   const f = enabled(t);
   watchJob(f.store, f.session.id, f.config.research, '123');

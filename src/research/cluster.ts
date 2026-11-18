@@ -671,7 +671,7 @@ export class ClusterMonitor {
           // A Slurm job submitted under another Unix user is invisible to our account: squeue and
           // sacct both return nothing, on the very first check. Without this the watch polls to
           // the budget instead of stopping, then posts an unconfirmed-completion error.
-          if (row.checks === 0 && !accountingDown) {
+          if (row.checks === 0 && !accountingDown && !queueUnknown) {
             status = 'watch-stopped';
             notVisibleMessage = `Slurm job ${row.job_id} (${row.id}) is not visible to this account: squeue and sacct both return nothing on the first check. If another Unix user submitted it, this monitor cannot watch it; watch it with a check that runs as that user. The watch is stopped.`;
             error = notVisibleMessage;
