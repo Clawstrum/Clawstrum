@@ -1805,24 +1805,52 @@ test('a quiet answer to another bot is accepted without a correction', async (t)
   }
 });
 
-for (const [name, result, delivered] of [
-  ['a short reply next to the quiet marker', 'Status sent two minutes ago.\n\nCLAWSTRUM_QUIET', []],
-  ['a status-already-sent reply', 'The ETA I gave was 14:00 (sent 12:18), not yet passed.', []],
+for (const [name, result, delivered, priorSend] of [
+  [
+    'a short reply next to the quiet marker',
+    'Status sent two minutes ago.\n\nCLAWSTRUM_QUIET',
+    [],
+    true,
+  ],
+  [
+    'a status-already-sent reply',
+    'The ETA I gave was 14:00 (sent 12:18), not yet passed.',
+    [],
+    false,
+  ],
   [
     'a why-this-fired reply',
     "The sweeper is stopped on purpose for the redo. That's why this fired.",
     [],
+    false,
   ],
   [
     'a no-update-needed reply',
     "I gave no start time for 12345678, so no slip update is needed. It's still pending.",
     [],
+    false,
   ],
   [
     'a real short status',
     'Branch copies: 727 of 800 cycles done.',
     ['Branch copies: 727 of 800 cycles done.'],
+    false,
   ],
+  ['a result value', 'The result was 42.', ['The result was 42.'], true],
+  [
+    'a results-saved reply',
+    'The results were saved to results.csv.',
+    ['The results were saved to results.csv.'],
+    true,
+  ],
+  ['a sent claim after a real send', 'Status sent two minutes ago.', [], true],
+  [
+    'a sent claim with no earlier send',
+    'Status sent two minutes ago.',
+    ['Status sent two minutes ago.'],
+    false,
+  ],
+  ['a nothing-new reply', 'Nothing new to report.', [], false],
 ] as const)
   test(`scheduled wake: ${name}`, async (t) => {
     const f = fixture(t);
@@ -1841,6 +1869,12 @@ for (const [name, result, delivered] of [
       codex: ok,
     });
     try {
+      const prior = priorSend
+        ? f.store.outbox(f.session.id, 'Branch copies: 700 of 800 cycles done.', {
+            origin: 'agent',
+          })
+        : '';
+      f.store.exec("UPDATE outbox SET status='sent' WHERE id=?", prior);
       f.store.enqueue({
         id: 'T',
         sessionId: f.session.id,
@@ -1852,7 +1886,9 @@ for (const [name, result, delivered] of [
       engine.tick();
       await settle(engine);
       assert.deepEqual(
-        f.store.all<any>('SELECT content FROM outbox ORDER BY rowid').map((r) => r.content),
+        f.store
+          .all<any>('SELECT content FROM outbox WHERE id<>? ORDER BY rowid', prior)
+          .map((r) => r.content),
         delivered,
       );
       assert.equal(

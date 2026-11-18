@@ -618,6 +618,13 @@ export class Store {
       since,
     ).some((row) => normalize(row.content) === target);
   }
+  recentAgentSend(sessionId: string, since: number): boolean {
+    return !!this.get(
+      `SELECT 1 FROM outbox WHERE session_id=? AND status='sent' AND origin='agent' AND created_at>=? LIMIT 1`,
+      sessionId,
+      since,
+    );
+  }
   private replyGeneration(logicalId: string): { scope: string; afterRow: number } {
     const row = this.get<{ value: string }>(
       'SELECT value FROM metadata WHERE key=?',

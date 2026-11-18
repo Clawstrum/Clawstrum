@@ -91,8 +91,11 @@ import { syncGroups, expireGroupEntries } from './groups/store.js';
 /** Bound duplicate comparisons to recently delivered messages from the same answer. */
 const RECAP_WINDOW_MS = 120_000;
 const RECAP_MIN_CHARS = 300;
-const WAKE_ECHO =
-  /(status|update|result)s? (was|went|were|sent|just)|already (sent|went out|reported|handled)|(sent|out|reported) (a|\d+|two|one) minutes? ago|not (yet )?(passed|past due)|nothing new to report|no (slip |status |new )?update (is )?needed|why this (fired|woke)|this (watcher|wake) fired (for|because)/i;
+const SILENT_ECHO =
+  /nothing new to report|no (slip |status |new )?update (is )?needed|not (yet )?(passed|past due)|why this (fired|woke)|this (watcher|wake) fired (for|because)/i;
+const SENT_ECHO =
+  /already (sent|went out|reported|handled)|(sent|out|reported) (a|\d+|two|one) minutes? ago|(status|update|result)s? (was |were )?(already |just )?(sent|went out|posted|reported)\b/i;
+const SENT_ECHO_WINDOW_MS = 2 * 60 * 60_000;
 
 /** Inbound id prefix for the follow-up that recovers a turn the CLI refused every tool call in. */
 const DENIAL_RECOVERY = 'denial-recovery:';
@@ -1959,7 +1962,14 @@ export class Engine {
           // silent. Two instruction fixes did not stop replies such as "Status sent two minutes
           // ago.\n\nCLAWSTRUM_QUIET" or "The ETA I gave was 14:00, not yet passed." reaching
           // the user (9 of them in five days in one deployment).
-          const wakeEcho = taskRun && !!reply && reply.length < 150 && WAKE_ECHO.test(reply);
+          // A reply claiming an earlier send is dropped only when this session really sent one.
+          const wakeEcho =
+            taskRun &&
+            !!reply &&
+            reply.length < 150 &&
+            (SILENT_ECHO.test(reply) ||
+              (SENT_ECHO.test(reply) &&
+                this.store.recentAgentSend(session.id, Date.now() - SENT_ECHO_WINDOW_MS)));
           if (wakeEcho)
             this.store.event(session.id, run.id, 'wake_echo_suppressed', { text: reply });
           const quiet = (!!result.trim() && !reply) || wakeEcho;
