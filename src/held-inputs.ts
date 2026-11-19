@@ -9,6 +9,8 @@ interface Held {
   author: string;
   text: string;
   at: number;
+  /** Names of the attachments, shown when the message has no text. */
+  attachments?: string[];
 }
 
 const key = (sessionId: string) => `held-inputs:${sessionId}`;
@@ -41,9 +43,12 @@ export function holdInput(
       },
       at: input.at,
     });
+    const names = input.attachments
+      .map((a) => (a as { name?: unknown } | null)?.name)
+      .filter((n): n is string => typeof n === 'string' && n.length > 0);
     const held = [
       ...read(store, sessionId),
-      { author: input.author, text: input.text, at: input.at },
+      { author: input.author, text: input.text, at: input.at, attachments: names },
     ];
     store.exec(
       'INSERT OR REPLACE INTO metadata(key,value) VALUES(?,?)',
@@ -61,12 +66,17 @@ export function holdInput(
 export function heldInputsPreamble(store: Store, sessionId: string): string {
   const held = read(store, sessionId);
   if (!held.length) return '';
-  const lines = held.map(
-    (h) =>
-      `[${new Date(h.at).toISOString()}] ${h.author}: ${
-        h.text.length > HELD_TEXT_LIMIT ? h.text.slice(0, HELD_TEXT_LIMIT) + ' [cut]' : h.text
-      }`,
-  );
+  const lines = held.map((h) => {
+    // A message with no text (a file, an image) must not read as an empty line.
+    const text = h.text.trim()
+      ? h.text
+      : h.attachments?.length
+        ? h.attachments.map((n) => `[attachment: ${n}]`).join(' ')
+        : '[empty message]';
+    return `[${new Date(h.at).toISOString()}] ${h.author}: ${
+      text.length > HELD_TEXT_LIMIT ? text.slice(0, HELD_TEXT_LIMIT) + ' [cut]' : text
+    }`;
+  });
   return `Earlier messages in this channel that did not name you (not answered):\n${lines.join('\n')}\n\nMessage that names you:\n`;
 }
 

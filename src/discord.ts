@@ -17,11 +17,13 @@ import type { Config } from './config.js';
 import { Store } from './store.js';
 import { Engine } from './engine.js';
 import { listTasks } from './scheduler.js';
-import type { Outbound, Session } from './types.js';
+import type { Attachment, Inbound, Outbound, Session } from './types.js';
 import { formatSwitchArgument, getModelOverride, parseSwitchArgument } from './account-routing.js';
 import { normalizeMessageText, stripQuietMarker } from './message-text.js';
 import { recordGroupChannel } from './groups/store.js';
 import { clearHeldInputs, heldInputsPreamble, holdInput } from './held-inputs.js';
+import { downloadAttachments } from './attachments.js';
+import { isVoice, transcribeVoiceNotes } from './voice.js';
 import { recordUserDecision } from './user-decisions.js';
 
 interface GroupRoute {
@@ -688,6 +690,8 @@ export class Discord {
   private recovering: Promise<void> | undefined;
   private lastRecovery = 0;
   private readonly pending = new Set<Promise<void>>();
+  /** Per channel session: a voice note still being transcribed. */
+  private readonly lanes = new Map<string, Promise<Attachment[]>>();
   constructor(
     readonly config: Config,
     readonly store: Store,
@@ -799,7 +803,7 @@ export class Discord {
     return !!this.store.get('SELECT 1 FROM metadata WHERE key=?', key);
   }
   /** An @-mention of this bot or its role, a reply that pings it, or its name as a word. */
-  private addressesMe(message: Message): boolean {
+  private addressesMe(message: Message, text: string = message.content): boolean {
     const me = this.client.user;
     if (!me) return true;
     if (message.mentions?.users?.has(me.id)) return true;
@@ -809,8 +813,54 @@ export class Discord {
       .filter((n): n is string => !!n && n.trim().length > 0)
       .map((n) => n.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
     return names.some((n) =>
-      new RegExp(`(^|[^\\p{L}\\p{N}_])${n}($|[^\\p{L}\\p{N}_])`, 'iu').test(message.content),
+      new RegExp(`(^|[^\\p{L}\\p{N}_])${n}($|[^\\p{L}\\p{N}_])`, 'iu').test(text),
     );
+  }
+  /**
+   * Download and transcribe the audio on a message that is not yet queued (a voice note in a channel shared
+   * with another bot, where the words decide whether it is answered). Returns all the attachments, the audio
+   * ones with their local path and transcript, or untouched if anything failed. Never throws.
+   */
+  private async hearVoice(
+    message: Message,
+    session: Session,
+    attachments: Attachment[],
+  ): Promise<Attachment[]> {
+    try {
+      const voice = attachments.filter(isVoice);
+      const probe: Inbound = {
+        id: message.id,
+        session_id: session.id,
+        author: message.author.displayName,
+        content: '',
+        attachments: JSON.stringify(voice),
+        kind: 'user',
+        status: 'queued',
+        attempts: 0,
+        batch_id: null,
+        interruptions: 0,
+        available_at: 0,
+        created_at: message.createdTimestamp,
+      };
+      const signal = AbortSignal.timeout(25 * 60 * 1000);
+      const ready = await downloadAttachments(
+        this.store,
+        [probe],
+        session.workspace,
+        this.config.runtime.attachmentMaxBytes,
+        signal,
+        this.config.runtime.maxAttempts,
+        this.engine.refreshAttachment,
+      );
+      if (!ready.length) return attachments;
+      await transcribeVoiceNotes(this.store, ready, this.config.voice, session.workspace, signal);
+      const done = JSON.parse(probe.attachments) as Attachment[];
+      let i = 0;
+      return attachments.map((a) => (isVoice(a) ? (done[i++] ?? a) : a));
+    } catch (error) {
+      this.report(error);
+      return attachments;
+    }
   }
   private isAllowed(user: string, guild: string | null, channel: TextBasedChannel): boolean {
     return accepts(
@@ -909,7 +959,7 @@ export class Discord {
       });
       return;
     }
-    const attachments = [...message.attachments.values()].map((a) => ({
+    let attachments: Attachment[] = [...message.attachments.values()].map((a) => ({
       name: a.name,
       url: a.url,
       size: a.size,
@@ -922,15 +972,47 @@ export class Discord {
       !groupRoute && !automated && this.config.discord.mentionOnlyWithBots
         ? this.sharedWithBot(session.channel_id, message.author.bot)
         : false;
+    // A voice note being transcribed must not be overtaken: later messages in this channel wait for it.
+    if (shared)
+      for (let prev = this.lanes.get(session.id); prev; prev = this.lanes.get(session.id))
+        await prev;
     if (shared && !this.addressesMe(message)) {
-      holdInput(this.store, session.id, {
-        id: message.id,
-        author: message.author.displayName,
-        text: message.content,
-        attachments,
-        at: message.createdTimestamp,
-      });
-      return;
+      const hasVoice = attachments.some(isVoice);
+      let named = false;
+      if (hasVoice && this.config.voice.enabled) {
+        // Its words are the message: hear it first, then check whether it names this bot.
+        if (this.store.get('SELECT 1 FROM history_records WHERE id=?', `inbound:${message.id}`))
+          return;
+        if (this.store.get('SELECT 1 FROM inbound WHERE id=?', message.id)) named = true;
+        else {
+          const lane = this.hearVoice(message, session, attachments).finally(() => {
+            if (this.lanes.get(session.id) === lane) this.lanes.delete(session.id);
+          });
+          this.lanes.set(session.id, lane);
+          attachments = await lane;
+          const heard = attachments.filter(isVoice).map((a) => a.transcript ?? '');
+          named = this.addressesMe(message, [message.content, ...heard].join('\n'));
+        }
+      }
+      if (!named) {
+        // Held text: what was typed, then what each voice note said (or that it could not be read).
+        const voiceLines = attachments
+          .filter(isVoice)
+          .map((a) =>
+            a.transcript !== undefined
+              ? `[voice note] ${a.transcript}`
+              : '[voice note, not transcribed]',
+          );
+        const text = [message.content, ...voiceLines].filter((l) => l.trim()).join('\n');
+        holdInput(this.store, session.id, {
+          id: message.id,
+          author: message.author.displayName,
+          text,
+          attachments,
+          at: message.createdTimestamp,
+        });
+        return;
+      }
     }
     const inserted = this.store.transaction(() => {
       const held = shared ? heldInputsPreamble(this.store, session.id) : '';
