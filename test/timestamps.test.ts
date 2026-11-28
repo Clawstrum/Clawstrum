@@ -56,7 +56,7 @@ test('non-resume continuation records carry local timestamps', (t) => {
   archiveRecord(f.store, {
     id: 'earlier',
     sessionId: f.session.id,
-    kind: 'assistant',
+    kind: 'activity',
     content: 'earlier reply',
     counted: true,
     at: winter,
@@ -78,7 +78,7 @@ test('non-resume continuation records carry local timestamps', (t) => {
   assert.ok(context.prompt.includes('Recent uncovered records'));
   assert.match(
     context.prompt,
-    /\{"id":"earlier","kind":"assistant","seq":\d+,"at":"2026-01-15T14:00:00\+00:00","content":"earlier reply"\}/,
+    /\{"id":"earlier","kind":"activity","seq":\d+,"at":"2026-01-15T14:00:00\+00:00","content":"earlier reply"\}/,
   );
   assert.doesNotMatch(context.prompt, /"created_at"/);
 });
