@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { ProviderFailure } from '../src/accounts.js';
 import {
   AcpRpcError,
+  GEMINI_MESSAGE_LIMIT_BYTES,
+  fitMessage,
   GEMINI_STEER_NOTE,
   acpFailure,
   acpMcpServers,
@@ -24,6 +26,7 @@ import { accountEnvironment, providers } from '../src/providers.js';
 import { geminiCommand, runtimeCommand } from '../src/runtime.js';
 import { accountSchema, registryAccountSchema, validateAccounts } from '../src/account-schema.js';
 import { geminiTurnUsage } from '../src/usage.js';
+import { ContextRefresh, readInstructionSnapshot } from '../src/instructions.js';
 import { testAccount } from '../src/account-test.js';
 import { addAccount } from '../src/account-cli.js';
 import { saveConfig } from '../src/config.js';
@@ -693,6 +696,61 @@ test('with the system-prompt append capability, the base prompt and instructions
   const plain = setup(t);
   await geminiAcpProvider.run(plain.request('text'));
   assert.equal(plain.received('session/new')[0].params._meta, undefined);
+});
+
+test('a changed AGENTS.md on a resumed session arrives in the message as CLAWSTRUM_CONTEXT_UPDATE with the changed section only', async (t) => {
+  const s = setup(t);
+  const agents = path.join(s.home, 'AGENTS.md');
+  fs.writeFileSync(agents, 'FIRST POLICY');
+  const sources = { home: s.home, workspace: s.cwd, profile: s.home, maxChars: 100000 };
+  const snapshot = readInstructionSnapshot(sources);
+  const refresh = new ContextRefresh({ instructions: 'INSTRUCTIONS BLOCK' } as ProviderRequest);
+  const previousRevision = refresh.revision(snapshot);
+  fs.writeFileSync(agents, 'SECOND POLICY');
+  await geminiAcpProvider.run(
+    s.request(
+      'resume',
+      { sessionId: 'old-session', contextRefresh: { sources, snapshot, previousRevision } },
+      { FAKE_ACP_APPEND: '1' },
+    ),
+  );
+  const text = s.received('session/prompt')[0].params.prompt[0].text as string;
+  assert.match(text, /^CLAWSTRUM_CONTEXT_UPDATE/);
+  assert.match(text, /SECOND POLICY/);
+  assert.ok(text.endsWith('\n\nUSER PROMPT'));
+  assert.ok(!text.includes('INSTRUCTIONS BLOCK'));
+  assert.ok(s.events.some((e) => e.type === 'context_updated'));
+});
+
+test('a message over agy limit is written whole to a file and sent with its start, a pointer and its end', async (t) => {
+  const s = setup(t);
+  const prompt = `START-OF-MESSAGE\n${'x'.repeat(GEMINI_MESSAGE_LIMIT_BYTES * 2)}\nEND-OF-MESSAGE the user words`;
+  await geminiAcpProvider.run(s.request('text', { prompt }, { FAKE_ACP_APPEND: '1' }));
+  const text = s.received('session/prompt')[0].params.prompt[0].text as string;
+  assert.ok(Buffer.byteLength(text, 'utf8') <= GEMINI_MESSAGE_LIMIT_BYTES);
+  assert.ok(text.startsWith('START-OF-MESSAGE'));
+  assert.ok(text.endsWith('END-OF-MESSAGE the user words'));
+  const file = /in (\S+gemini-messages\/[0-9a-f]{64}\.txt)/.exec(text)?.[1];
+  assert.ok(file, 'the message names the file');
+  assert.equal(fs.readFileSync(file!, 'utf8'), prompt);
+  assert.ok(
+    s.events.some(
+      (e) => e.type === 'diagnostic' && (e.detail as any).event === 'gemini_message_too_long',
+    ),
+  );
+});
+
+test('fitMessage cuts on character boundaries and leaves a short message alone', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fit-'));
+  try {
+    assert.equal(fitMessage('short', dir).text, 'short');
+    assert.equal(fitMessage('short', dir).file, undefined);
+    const fit = fitMessage('é'.repeat(5000), dir, 3000);
+    assert.ok(Buffer.byteLength(fit.text, 'utf8') <= 3000);
+    assert.ok(!fit.text.includes('�'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('account effort high sets the thinking level; medium or no effort leaves it', async (t) => {
