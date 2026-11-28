@@ -55,7 +55,7 @@ A resumed session's prompt holds:
 
 Times use `runtime.timezone`, default the host's zone. Tool results show times the same way, except `group_board`, which takes Unix milliseconds. The time filters of `history` and `research_status` accept the same form.
 
-A new session's prompt also starts with recent history that consolidation has not covered yet: at most 100 records after the last completed consolidation, then cut to the last `runtime.historyChars` characters. It is labeled incomplete and points to the `history` tool for the rest. A planned session change waits for consolidation to finish.
+A new session's prompt also starts with recent history, in two labeled parts. Part 1 is the recent conversation: the last `runtime.continuity.messages` (default 60) person messages and replies actually sent, oldest first, in at most `runtime.continuity.share` (default 0.6) of `runtime.historyChars`. It includes messages already consolidated into memory and skips quiet replies, scheduled wakes and refused ranges. Part 2 is recent work: at most 100 tool and activity records after the last completed consolidation, cut to the budget part 1 left. It is labeled incomplete and points to the `history` tool for the rest. A planned session change waits for consolidation to finish.
 
 With [Jev](jev.md) on, the skill it picks goes into the prompt for that turn, so a changing pick doesn't refresh the instructions. Without a Jev answer, the current input is matched against the phrases in each skill's `triggers:` frontmatter. The top match's `SKILL.md` is loaded (at most 12,000 characters) with a note that it may be wrong, and up to two more are named. Skills without `triggers:` never match.
 
@@ -84,6 +84,7 @@ Sizes are JavaScript string lengths, not tokens.
 | Workspace and skill blocks             | 12,000 characters each, cut with a marker                                         |
 | Accounts section                       | 2,000 characters                                                                  |
 | `runtime.historyChars`, default 32,000 | Recent uncovered history in a new session's prompt                                |
+| `runtime.continuity`, default `{messages: 60, share: 0.6}` | How much of `historyChars` goes to recent conversation before the work tail |
 | Claude refresh hook                    | 12,000 bytes, then a file under `W/history/context-updates/`                      |
 
 Standing instructions first reserve up to 1,024 characters per source, then give spare room to `AGENTS.md` instructions before imports. An overlong source keeps its beginning and end with a marker pointing to the file.

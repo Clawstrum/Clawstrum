@@ -1416,6 +1416,7 @@ export class Engine {
           !contextRetry,
           this.config.workAlone.enabled,
           this.accountsNote(),
+          this.config.runtime.continuity,
         );
         timingEvent(this.store, run, 'context', contextStart, {
           promptChars: context.prompt.length,
