@@ -79,8 +79,8 @@ Sizes are JavaScript string lengths, not tokens.
 
 | Limit                                  | Behavior                                                                          |
 | -------------------------------------- | --------------------------------------------------------------------------------- |
-| `runtime.promptChars`, default 100,000 | Total characters for `instructions` plus `prompt`                                 |
-| Standing instructions                  | `max(2000, floor(promptChars * 0.6) - 4000)`, 56,000 by default, headers included |
+| `runtime.promptChars`, default 400,000 | Total characters for `instructions` plus `prompt`                                 |
+| Standing instructions                  | `max(2000, floor(promptChars * 0.6) - 4000)`, 236,000 by default, headers included|
 | Workspace and skill blocks             | 12,000 characters each, cut with a marker                                         |
 | Accounts section                       | 2,000 characters                                                                  |
 | `runtime.historyChars`, default 32,000 | Recent uncovered history in a new session's prompt                                |
