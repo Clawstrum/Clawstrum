@@ -23,6 +23,7 @@ import { readSkills, skillFiles, type SkillEntry } from './context.js';
 import { DEFAULT_AGENTS } from './default-instructions.js';
 import { BASE_PROMPT } from './base-prompt.js';
 import { REFRESH_PROTOCOL, DELIVERY_PROTOCOL } from './instructions.js';
+import { stuckMaintenance, describeStuck, type StuckMaintenance } from './maintenance-alert.js';
 import { registerCoreTools, type RegisterFn } from './mcp.js';
 import { registerResearchTools } from './research/tools.js';
 
@@ -115,6 +116,8 @@ export interface DashboardData {
   sharedAgentsMd: string;
   channelAgentsMd: Array<{ channelId: string; title: string; content: string }>;
   builtinSystemPrompt: string;
+  /** Memory passes that are blocked or have not moved for 24 hours (src/maintenance-alert.ts). */
+  maintenanceStuck: StuckMaintenance[];
 }
 function packageVersion(): string {
   try {
@@ -304,6 +307,7 @@ export function collectDashboardData(
     builtinSystemPrompt: [BASE_PROMPT, DEFAULT_AGENTS, REFRESH_PROTOCOL, DELIVERY_PROTOCOL].join(
       '\n\n---\n\n',
     ),
+    maintenanceStuck: reader ? stuckMaintenance(reader, Date.now()) : [],
   };
 }
 
@@ -678,6 +682,20 @@ export function renderDashboardPosts(data: DashboardData): DashboardPost[] {
     title: title('System prompt (built-in)'),
     summary: summarize([data.builtinSystemPrompt]),
     body: data.builtinSystemPrompt,
+  });
+  const stuckLines = data.maintenanceStuck.length
+    ? data.maintenanceStuck.map(
+        (m) => `- ${describeStuck(m, (id) => data.channels.find((c) => c.channelId === id)?.name)}`,
+      )
+    : ['No memory pass is blocked or stalled.'];
+  posts.push({
+    key: 'maintenance',
+    title: title('Memory maintenance health'),
+    summary: summarize(stuckLines),
+    body: [
+      'A memory pass is listed when it is blocked after repeated rejections, or has not moved its position for more than 24 hours while the channel has newer history.',
+      ...stuckLines,
+    ].join('\n'),
   });
   // Built last so the "other posts" list can name every post actually in this sync; inserted at
   // the front afterward so Overview still renders first.

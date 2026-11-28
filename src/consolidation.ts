@@ -56,6 +56,10 @@ interface Progress {
   daily?: boolean;
   targetRevision?: string;
   protectedWork?: Record<string, string>;
+  /** References the model dropped without resolution evidence. The harness keeps them verbatim in
+   * Current work (one marked line) and no longer protects them, so one dropped reference cannot
+   * block the pass forever. Value: the source record that first required the reference. */
+  keptWork?: Record<string, string>;
   referenceParser?: number;
   reviewActions?: ReviewActions;
   /** Consecutive passes rejected for this exact input chunk, including record slice offsets. */
@@ -70,7 +74,7 @@ interface Progress {
   blockedDelayMs?: number;
   blockedRejections?: number;
 }
-const MAX_REJECTIONS = 3;
+export const MAX_REJECTIONS = 3;
 const BLOCKED_INITIAL_MS = 6 * 3600000;
 const BLOCKED_MAX_MS = 24 * 3600000;
 const responseSchema = z
@@ -136,6 +140,75 @@ function workReferences(text: string): string[] {
       ),
     ]),
   ];
+}
+/** Marker that starts the one Current-work line the harness uses for references it kept. */
+export const KEPT_WORK_MARKER =
+  'Older work references kept by the memory pass (not checked as resolved):';
+function keptLineIndex(lines: string[]): number {
+  return lines.findIndex((line) => line.trimStart().startsWith(KEPT_WORK_MARKER));
+}
+/** References already on the kept line of a Current work text; they never become protected again. */
+function keptReferences(text: string): string[] {
+  const lines = text.split('\n');
+  const at = keptLineIndex(lines);
+  if (at < 0) return [];
+  const line = lines[at]!.replace(/\(sources:[^)]*\)/, '');
+  return line
+    .slice(line.indexOf(KEPT_WORK_MARKER) + KEPT_WORK_MARKER.length)
+    .split(/[\s,]+/)
+    .map((token) => token.replace(/[`"']/g, '').replace(/[.;:]+$/, ''))
+    .filter(Boolean);
+}
+/** Current work with one kept line holding every reference in `kept` (reference -> source id). */
+function withKeptLine(text: string, kept: Record<string, string>): string {
+  const lines = text.split('\n').filter((line) => !line.trimStart().startsWith(KEPT_WORK_MARKER));
+  const references = Object.keys(kept);
+  if (!references.length) return lines.join('\n').trim();
+  const sources = [...new Set(Object.values(kept))]
+    .filter((id) => !id.startsWith('memory:'))
+    .map((id) => `history:${id}`);
+  lines.push(
+    `${KEPT_WORK_MARKER} ${references.join(', ')}${sources.length ? ` (sources: ${sources.join(', ')})` : ''}`,
+  );
+  return lines.join('\n').trim();
+}
+const DROPPED_REFERENCE_ERROR = /Consolidation dropped unresolved work reference/;
+export function isDroppedReferenceBlock(
+  state: Pick<Progress, 'lastError' | 'rejections' | 'blockedUntil'>,
+): boolean {
+  return (
+    DROPPED_REFERENCE_ERROR.test(state.lastError ?? '') &&
+    (Boolean(state.blockedUntil) || (state.rejections ?? 0) > 0)
+  );
+}
+/** True when the saved consolidation pass of this scope is blocked only by a dropped work reference. */
+export function consolidationDroppedReferenceBlock(
+  store: Pick<Store, 'get'>,
+  sessionId: string | null,
+): boolean {
+  const saved = store.get<{ value: string }>(
+    'SELECT value FROM metadata WHERE key=?',
+    key(sessionId),
+  );
+  try {
+    return !!saved && isDroppedReferenceBlock(JSON.parse(saved.value));
+  } catch {
+    return false;
+  }
+}
+function clearRejection(state: Progress): void {
+  for (const field of [
+    'rejectedChunk',
+    'rejectedCursor',
+    'rejectedOffset',
+    'rejections',
+    'lastError',
+    'lastResponse',
+    'blockedUntil',
+    'blockedDelayMs',
+    'blockedRejections',
+  ] as const)
+    delete state[field];
 }
 export function consolidationCoverage(store: Store, sessionId: string | null): number {
   return Number(
@@ -335,6 +408,12 @@ export async function consolidateMemory(input: {
     : consolidationCoverage(store, sessionId);
   const saved = store.get<{ value: string }>('SELECT value FROM metadata WHERE key=?', name);
   let state: Progress | undefined = saved ? JSON.parse(saved.value) : undefined;
+  if (state && !review && isDroppedReferenceBlock(state)) {
+    // Saved before dropped references were kept automatically. The only failure was a dropped
+    // reference, which no longer rejects, so the position resumes now instead of backing off.
+    clearRejection(state);
+    save(store, name, state);
+  }
   input.signal?.throwIfAborted();
   const current = observeMemory(store, sessionId);
   const shared = sessionId ? observeMemory(store, null) : current;
@@ -470,13 +549,27 @@ export async function consolidateMemory(input: {
       ...(review ? { reviewActions: emptyReviewActions() } : {}),
       ...(daily ? { daily: true } : {}),
       referenceParser: 2,
+      ...(review
+        ? {}
+        : {
+            keptWork: Object.fromEntries(
+              keptReferences(sections['Current work'] ?? '').map((reference) => [
+                reference,
+                `memory:${sessionId ?? 'shared'}:${current.revision}`,
+              ]),
+            ),
+          }),
       protectedWork: review
         ? {}
         : Object.fromEntries(
-            workReferences(sections['Current work'] ?? '').map((reference) => [
-              reference,
-              `memory:${sessionId ?? 'shared'}:${current.revision}`,
-            ]),
+            workReferences(sections['Current work'] ?? '')
+              .filter(
+                (reference) => !keptReferences(sections['Current work'] ?? '').includes(reference),
+              )
+              .map((reference) => [
+                reference,
+                `memory:${sessionId ?? 'shared'}:${current.revision}`,
+              ]),
           ),
     };
     save(store, name, state);
@@ -656,7 +749,7 @@ export async function consolidateMemory(input: {
             part.id,
           )!;
           for (const reference of workReferences(source.content))
-            state.protectedWork[reference] = part.id;
+            if (!state.keptWork?.[reference]) state.protectedWork[reference] = part.id;
         }
       const references = new Map(next.parts.map((part, index) => [`s${index + 1}`, part.id]));
       const memoryLabels = new Map<string, string>();
@@ -796,6 +889,8 @@ export async function consolidateMemory(input: {
       let decoded: any;
       let result!: z.infer<typeof responseSchema>;
       let resolvedWork: string[] = [];
+      let keptNow: Record<string, string> = {};
+      let keptAll: Record<string, string> | undefined;
       let repairs = 0;
       let countedRejection = false;
       // Seed the retry with why the previous pass rejected this same chunk. validationError and
@@ -893,6 +988,7 @@ export async function consolidateMemory(input: {
               result.sections[name] = nestMemoryContent(expandCitations(result.sections[name]));
             const rendered = Object.values(result.sections).join('\n');
             resolvedWork = [];
+            keptNow = {};
             for (const reference of Object.keys(state.protectedWork)) {
               if (rendered.includes(reference)) continue;
               const resolution = result.resolvedWork?.find((r) => r.reference === reference);
@@ -906,11 +1002,23 @@ export async function consolidateMemory(input: {
                 !/\b(completed|finished|cancelled|canceled|resolved|superseded|no longer needed)\b/i.test(
                   source,
                 )
-              )
-                throw new Error(
-                  `Consolidation dropped unresolved work reference ${reference}; retain it verbatim or retrieve explicit resolution evidence. Native session retained`,
-                );
+              ) {
+                // A dropped reference no longer rejects the chunk: a model that keeps dropping one
+                // reference blocked the pass for months. The harness keeps it verbatim instead.
+                keptNow[reference] = state.protectedWork[reference]!;
+                continue;
+              }
               resolvedWork.push(reference);
+            }
+            if (!review) {
+              // One marked line holds every kept reference, rebuilt each time, so it never grows
+              // past the set of references and a copy the model kept is not duplicated.
+              const kept = { ...(state.keptWork ?? {}), ...keptNow };
+              for (const reference of keptReferences(result.sections['Current work']))
+                kept[reference] ??= next.parts.at(-1)!.id;
+              for (const reference of resolvedWork) delete kept[reference];
+              result.sections['Current work'] = withKeptLine(result.sections['Current work'], kept);
+              keptAll = kept;
             }
             replaceSections(current, result.sections);
             if (!review && result.reviewActions)
@@ -1041,6 +1149,11 @@ export async function consolidateMemory(input: {
       }
       controller.signal.throwIfAborted();
       for (const reference of resolvedWork) delete state.protectedWork[reference];
+      if (keptAll) {
+        state.keptWork = keptAll;
+        // A kept reference is no longer protected, so it is not required of the next proposal.
+        for (const reference of Object.keys(keptAll)) delete state.protectedWork[reference];
+      }
       state.sections = result.sections;
       if (review) state.reviewActions = result.reviewActions;
       state.cursor = next.cursor;
@@ -1049,7 +1162,8 @@ export async function consolidateMemory(input: {
       delete state.rebase;
       if (!review)
         for (const reference of workReferences(result.sections['Current work']))
-          state.protectedWork[reference] ??= next.parts.at(-1)!.id;
+          if (!state.keptWork?.[reference])
+            state.protectedWork[reference] ??= next.parts.at(-1)!.id;
       archiveRecord(store, {
         id: `${review ? 'memory-review' : 'consolidation'}-chunk:${state.id}:${state.processed}`,
         sessionId,

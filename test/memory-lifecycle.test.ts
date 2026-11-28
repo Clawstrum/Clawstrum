@@ -610,14 +610,13 @@ test('migration flattens shared policy once and preserves external original inst
   assert.equal(fs.readFileSync(shared, 'utf8'), 'SHARED_POLICY_ONLY_ONCE');
 });
 
-test('a model that drops an unresolved job or artifact cannot commit or rotate', async (t) => {
+test('a model that drops an unresolved job or artifact does not block: the harness keeps the references', async (t) => {
   const f = fixture(t);
   ensureMemory(f.store, null);
   updateMemory(f.store, f.session.id, {
     'Current work':
       'Job 7712331 is submitted. Artifact /tmp/result-7712331.csv. Check it before resubmitting.',
   });
-  f.store.exec('UPDATE sessions SET remote_id=? WHERE id=?', 'keep-native', f.session.id);
   archiveRecord(f.store, {
     id: 'later-message',
     sessionId: f.session.id,
@@ -625,29 +624,28 @@ test('a model that drops an unresolved job or artifact cannot commit or rotate',
     content: 'An unrelated observation.',
     counted: true,
   });
-  await assert.rejects(
-    consolidateMemory({
-      store: f.store,
-      sessionId: f.session.id,
-      config: { ...f.config.runtime.consolidation, thresholdBytes: 1 },
-      call: async ({ prompt }) => {
-        const p = JSON.parse(prompt);
-        return JSON.stringify({
-          chunk: p.chunk,
-          sections: {
-            'Working understanding': 'Observation',
-            'Current work': '',
-            'Research state': '',
-          },
-          sources: [],
-        });
-      },
-    }),
-    /dropped unresolved work/,
-  );
-  assert.equal(f.store.session(f.session.id).remote_id, 'keep-native');
-  assert.equal(consolidationCoverage(f.store, f.session.id), 0);
-  assert.match(observeMemory(f.store, f.session.id).memory, /7712331/);
+  const result = await consolidateMemory({
+    store: f.store,
+    sessionId: f.session.id,
+    config: { ...f.config.runtime.consolidation, thresholdBytes: 1 },
+    call: async ({ prompt }) => {
+      const p = JSON.parse(prompt);
+      return JSON.stringify({
+        chunk: p.chunk,
+        sections: {
+          'Working understanding': 'Observation',
+          'Current work': '',
+          'Research state': '',
+        },
+        sources: [],
+      });
+    },
+  });
+  assert.equal(result, 'committed');
+  const memory = observeMemory(f.store, f.session.id).memory;
+  assert.match(memory, /Older work references kept by the memory pass/);
+  assert.match(memory, /7712331/);
+  assert.match(memory, /\/tmp\/result-7712331\.csv/);
 });
 
 test('work protection distinguishes artifact paths from ratios, including saved old progress', async (t) => {
