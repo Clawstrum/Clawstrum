@@ -91,7 +91,7 @@ All fields are under `runtime`.
 | `timezone`                           | host zone            | IANA zone for the agent's clock, time stamps, self-review and usage reports                                                 |
 | `abortGraceMs`                       | `3000`               | Grace for a cooperative abort, 100 to 10000                                                                                 |
 | `inputReleaseGraceMs`                | `10000`              | How long a Claude input stream stays open after background work settles, 0 to 60000                                         |
-| `promptChars`                        | `100000`             | Context characters the host adds to a prompt, 8000 to 1000000                                                               |
+| `promptChars`                        | `400000`             | Context characters the host adds to a prompt, 8000 to 1000000                                                               |
 | `historyChars`                       | `32000`              | Characters of recent portable history, 2000 to 200000                                                                       |
 | `unknownQuotaCooldownMs`             | `900000`             | Lifetime of a quota observation with no reset time, at least 1000                                                           |
 | `proactiveThreshold`                 | `0.95`               | Usage, 0 to 1, at which a route with a known reset stops being used                                                         |
