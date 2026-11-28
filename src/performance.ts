@@ -4,6 +4,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import type { Store } from './store.js';
 import type { Run } from './types.js';
+import { stuckMaintenance } from './maintenance-alert.js';
 
 type Reader = Pick<Store, 'get' | 'all'>;
 type TimedRun = Run & { started_at: number; ended_at: number | null; account_id: string | null };
@@ -315,6 +316,9 @@ export function performanceReport(
       truncated,
     };
   });
+  const maintenanceStuck = stuckMaintenance(store, now).filter(
+    (m) => !input.sessionId || m.sessionId === input.sessionId,
+  );
   const runtime = meta('performance:runtime');
   const heartbeat = Number(meta('heartbeat') ?? 0);
   const queue = store.all<{
@@ -344,10 +348,22 @@ export function performanceReport(
         ...(queue.some((q) => q.kind === 'user' && now - q.oldest > 60000)
           ? ['user_queue_over_one_minute']
           : []),
+        ...(maintenanceStuck.length ? ['maintenance_blocked'] : []),
         ...(runs.some((r) => r.nativeCompaction.active && r.status === 'running')
           ? ['provider_native_compaction_active']
           : []),
       ],
+      maintenanceStuck: maintenanceStuck.map((m) => ({
+        kind: m.kind,
+        sessionId: m.sessionId,
+        channelId: m.channelId,
+        reason: m.reason,
+        stuckMs: m.stuckMs,
+        since: new Date(m.sinceMs).toISOString(),
+        position: m.cursor,
+        rejections: m.rejections,
+        lastError: m.lastError,
+      })),
       recovery: meta('discord-recovery'),
       queued: queue.map((q) => ({
         ...q,

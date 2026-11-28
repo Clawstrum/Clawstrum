@@ -124,6 +124,10 @@ const schema = z
             // the scan itself, not its per-session query count, keeps a due session's wait bounded
             // by this interval, not by how fast ticks happen to run.
             scanIntervalMs: z.number().int().min(1000).max(3600000).default(60000),
+            // Discord channel that receives a notice when a memory pass is blocked or has not moved
+            // for 24 hours (at most one notice per pass per 24 hours). Empty turns the notice off;
+            // `clawstrum performance` still lists the pass as `maintenance_blocked`.
+            alertChannelId: z.string().default(''),
           })
           .strict()
           .prefault({}),
