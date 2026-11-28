@@ -210,6 +210,52 @@ function clearRejection(state: Progress): void {
   ] as const)
     delete state[field];
 }
+/**
+ * Startup repair: every saved consolidation pass that is blocked only by a dropped work reference
+ * gets its rejection fields cleared and its `maintenance-retry:<id>:rotation` backoff reset, so
+ * it is due again at once instead of only when the scheduler happens to pick it. Rows are
+ * overwritten, never deleted, and the cleared values are archived first. Returns the cleared keys.
+ */
+export function clearDroppedReferenceBlocks(store: Store, now = Date.now()): Array<string | null> {
+  const cleared: Array<string | null> = [];
+  const rows = store.all<{ key: string; value: string }>(
+    "SELECT key,value FROM metadata WHERE key GLOB 'consolidation:*' AND key NOT GLOB 'consolidation:*:*'",
+  );
+  for (const row of rows) {
+    let state: Progress;
+    try {
+      state = JSON.parse(row.value);
+    } catch {
+      continue;
+    }
+    if (!state || typeof state !== 'object' || !isDroppedReferenceBlock(state)) continue;
+    const scope = row.key.slice('consolidation:'.length);
+    const sessionId = scope === 'shared' ? null : scope;
+    if (sessionId && !store.get('SELECT id FROM sessions WHERE id=?', sessionId)) continue;
+    store.transaction(() => {
+      archiveRecord(store, {
+        id: `consolidation-block-cleared:${scope}:${state.id ?? 'none'}:${now}`,
+        sessionId,
+        kind: 'consolidation_block_cleared',
+        content: {
+          reason: 'blocked only by a dropped work reference, which no longer rejects',
+          rejections: state.rejections,
+          lastError: state.lastError,
+          rejectedCursor: state.rejectedCursor,
+          rejectedOffset: state.rejectedOffset,
+          blockedUntil: state.blockedUntil,
+        },
+      });
+      clearRejection(state);
+      save(store, row.key, state);
+      const retryKey = `maintenance-retry:${scope}:rotation`;
+      if (store.get('SELECT key FROM metadata WHERE key=?', retryKey))
+        save(store, retryKey, { failures: 0, retryAt: 0 });
+    });
+    cleared.push(sessionId);
+  }
+  return cleared;
+}
 export function consolidationCoverage(store: Store, sessionId: string | null): number {
   return Number(
     store.get<{ value: string }>(

@@ -1,5 +1,5 @@
 import type { SQLInputValue } from 'node:sqlite';
-import { MAX_REJECTIONS, isDroppedReferenceBlock } from './consolidation.js';
+import { MAX_REJECTIONS } from './consolidation.js';
 
 /** A memory pass that is blocked or has not moved for this long is reported. */
 export const STUCK_AFTER_MS = 24 * 3600000;
@@ -109,8 +109,9 @@ export function trackMaintenance(
 
 /**
  * Saved memory passes that need a person to know about them:
- * - blocked: three rejections at one position (a backoff is set), unless the only failure was a
- *   dropped work reference, which the next pass resumes by itself;
+ * - blocked: three rejections at one position (a backoff is set), whatever the error. A pass
+ *   blocked by a dropped work reference is cleared at engine startup and when the pass next
+ *   starts; if it still shows the rejections here, it has not advanced and a person should know;
  * - no_progress: the pass has not moved its cursor for more than STUCK_AFTER_MS while history
  *   after the cursor exists.
  * Pure read: it never writes.
@@ -138,7 +139,7 @@ export function stuckMaintenance(reader: MaintenanceReader, now: number): StuckM
       rejections,
       lastError: pass.lastError ?? null,
     };
-    if (blocked && !(kind === 'consolidation' && isDroppedReferenceBlock(pass))) {
+    if (blocked) {
       const first = reader.get<{ at: number | null }>(
         `SELECT min(created_at) at FROM history_records WHERE id LIKE ?`,
         `${kind}-blocked:${pass.id}:%`,

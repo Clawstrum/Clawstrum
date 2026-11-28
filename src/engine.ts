@@ -10,6 +10,7 @@ import {
   maintenanceBudget,
   reserveMaintenanceCall,
   MaintenanceDeferred,
+  type BudgetOptions,
 } from './maintenance-budget.js';
 import { memoryReviewDue, memoryReviewKey, requestMemoryReview } from './memory-review.js';
 import { ResearchWorkers } from './research/workers.js';
@@ -18,6 +19,7 @@ import { WorkAloneMonitor, workAloneActive } from './work-alone.js';
 import {
   consolidateMemory,
   consolidationCoverage,
+  clearDroppedReferenceBlocks,
   consolidationDroppedReferenceBlock,
 } from './consolidation.js';
 import {
@@ -131,6 +133,8 @@ function mcpInvocation(): string[] {
   const cli = path.join(path.dirname(sourceModule), development ? 'cli.ts' : 'cli.js');
   return development ? ['--import', import.meta.resolve('tsx'), cli, 'mcp'] : [cli, 'mcp'];
 }
+/** Metadata row prefix: `maintenance-attempt:<session id | shared>` = epoch ms of the last pass start. */
+const ATTEMPT_PREFIX = 'maintenance-attempt:';
 export class Engine {
   readonly active = new Map<string, Active>();
   readonly maintenance = new Map<
@@ -143,6 +147,21 @@ export class Engine {
   private lastConsolidationScan = 0;
   private maintenanceUsed(id: string): number {
     return [...this.maintenance.values()].filter((s) => s.accountId === id).length;
+  }
+  /**
+   * The budget limit, pacing interval and options of one maintenance call. The scheduler's
+   * availability check and the reservation in runMaintenance both use this, so a pass the
+   * scheduler starts is not then deferred by a different rule (2026-11-28: a pass was started
+   * as if a call was free and the reservation refused it, every scan).
+   */
+  private maintenanceBudgetArgs(
+    priority: boolean,
+    daily: boolean,
+  ): [limit: number, minIntervalMs: number, options: BudgetOptions] {
+    const m = this.config.runtime.maintenance;
+    return daily
+      ? [this.config.runtime.consolidation.daily.maxCallsPerDay, m.minIntervalMs, { daily: true }]
+      : [m.maxCallsPerDay, m.minIntervalMs, { priority, reserve: m.requestedReserve }];
   }
   /** Maintenance shares credential slots with leads and research subagents. */
   private runMaintenance(
@@ -174,18 +193,8 @@ export class Engine {
     let id: string;
     try {
       // The daily consolidation pass counts against its own cap, never the shared one.
-      id = reserveMaintenanceCall(
-        this.store,
-        daily
-          ? this.config.runtime.consolidation.daily.maxCallsPerDay
-          : this.config.runtime.maintenance.maxCallsPerDay,
-        role,
-        Date.now(),
-        this.config.runtime.maintenance.minIntervalMs,
-        daily
-          ? { daily: true }
-          : { priority, reserve: this.config.runtime.maintenance.requestedReserve },
-      ).id;
+      const [limit, minIntervalMs, options] = this.maintenanceBudgetArgs(priority, daily);
+      id = reserveMaintenanceCall(this.store, limit, role, Date.now(), minIntervalMs, options).id;
     } catch (error) {
       return Promise.reject(error);
     }
@@ -307,6 +316,8 @@ export class Engine {
     readonly adapters: Record<ProviderName, Provider> = supervisedProviders,
   ) {
     initializeMaintenanceBudget(store);
+    // Saved passes blocked only by a dropped work reference resume now, not when first picked.
+    clearDroppedReferenceBlocks(store);
     initializeUsageLedger(store);
     this.pool = new AccountPool(
       config.accounts,
@@ -776,26 +787,15 @@ export class Engine {
     );
   }
   private maintenanceAvailable(now: number, priority = false): boolean {
-    return (
-      this.maintenanceSlotFree(now) &&
-      maintenanceBudget(
-        this.store,
-        this.config.runtime.maintenance.maxCallsPerDay,
-        now,
-        this.config.runtime.maintenance.minIntervalMs,
-        { priority, reserve: this.config.runtime.maintenance.requestedReserve },
-      ).available
-    );
+    return this.maintenanceSlotFree(now) && this.budgetAvailable(now, priority, false);
+  }
+  private budgetAvailable(now: number, priority: boolean, daily: boolean): boolean {
+    const [limit, minIntervalMs, options] = this.maintenanceBudgetArgs(priority, daily);
+    return maintenanceBudget(this.store, limit, now, minIntervalMs, options).available;
   }
   /** Room under the daily consolidation pass's own call cap (separate from the shared one). */
   private dailyBudgetAvailable(now: number): boolean {
-    return maintenanceBudget(
-      this.store,
-      this.config.runtime.consolidation.daily.maxCallsPerDay,
-      now,
-      0,
-      { daily: true },
-    ).available;
+    return this.budgetAvailable(now, false, true);
   }
   private scheduleConsolidation(now: number): void {
     // A requested pass may use the reserved calls and ignores pacing; everything else may not.
@@ -816,11 +816,23 @@ export class Engine {
       !!this.config.runtime.consolidation.enabled &&
       !!this.store.get('SELECT key FROM metadata WHERE key=?', consolidationRequestKey(id));
     // Channels with a pending compaction request go first, so a backlog elsewhere cannot hold them.
+    // The rest go in order of how long ago their last pass attempt started (oldest first, never
+    // attempted counts as oldest; ties keep newest session first), so one session whose pass is
+    // deferred again and again cannot hold the single maintenance slot ahead of all the others.
+    // One query reads every attempt time; the sort is stable.
+    const attemptedAt = new Map(
+      this.store
+        .all<{
+          key: string;
+          value: string;
+        }>("SELECT key,value FROM metadata WHERE key GLOB 'maintenance-attempt:*'")
+        .map((row) => [row.key.slice(ATTEMPT_PREFIX.length), Number(row.value) || 0] as const),
+    );
     const all = this.store.all<Session>('SELECT * FROM sessions ORDER BY created_at DESC');
+    const waiting = (s: Session | null) => attemptedAt.get(s?.id ?? 'shared') ?? 0;
     const sessions: Array<Session | null> = [
       ...all.filter((s) => hasRequest(s.id)),
-      ...all.filter((s) => !hasRequest(s.id)),
-      null,
+      ...[...all.filter((s) => !hasRequest(s.id)), null].sort((a, b) => waiting(a) - waiting(b)),
     ];
     for (const session of sessions) {
       const sessionId = session?.id ?? null;
@@ -947,6 +959,12 @@ export class Engine {
         );
       const controller = new AbortController();
       this.consolidationWorkers.set(workerKey, controller);
+      // Remember when this session last got a turn, so the next scan serves the ones waiting longest.
+      this.store.exec(
+        'INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+        `${ATTEMPT_PREFIX}${workerKey}`,
+        String(Date.now()),
+      );
       const pass = consolidateMemory({
         store: this.store,
         sessionId,

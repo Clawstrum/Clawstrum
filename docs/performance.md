@@ -48,7 +48,7 @@ If your message stays queued for two minutes while the provider has been silent 
 
 `runtime.queuedInputTimeoutMs` sets the wait (default 120000). 0 turns it off. The events `live_input_rejected` and `queued_input_handoff` record these cases without message content.
 
-In `clawstrum maintenance status`, `remaining` can be above zero while `available` is false, because background calls start at least 30 minutes apart. See [memory call limits](memory-lifecycle.md#call-limits).
+In `clawstrum maintenance status`, `remaining` can be above zero while `available` is false, because background calls start at least 10 minutes apart. See [memory call limits](memory-lifecycle.md#call-limits).
 
 ## Usage report
 

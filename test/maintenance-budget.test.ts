@@ -17,8 +17,8 @@ const DAY = 86400000;
 test('maintenance reservations are global, rolling, durable and shared by database connections', (t) => {
   const f = fixture(t),
     now = Date.now();
-  assert.equal(f.config.runtime.maintenance.maxCallsPerDay, 24);
-  assert.equal(f.config.runtime.maintenance.minIntervalMs, 1800000);
+  assert.equal(f.config.runtime.maintenance.maxCallsPerDay, 96);
+  assert.equal(f.config.runtime.maintenance.minIntervalMs, 600000);
   initializeMaintenanceBudget(f.store, now);
   reserveMaintenanceCall(f.store, 2, 'consolidator', now);
   const other = new Store(f.home);
