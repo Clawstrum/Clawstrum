@@ -77,15 +77,15 @@ After a native compaction, the [compaction hook](memory-lifecycle.md#background-
 
 Sizes are JavaScript string lengths, not tokens.
 
-| Limit                                  | Behavior                                                                          |
-| -------------------------------------- | --------------------------------------------------------------------------------- |
-| `runtime.promptChars`, default 100,000 | Total characters for `instructions` plus `prompt`                                 |
-| Standing instructions                  | `max(2000, floor(promptChars * 0.6) - 4000)`, 56,000 by default, headers included |
-| Workspace and skill blocks             | 12,000 characters each, cut with a marker                                         |
-| Accounts section                       | 2,000 characters                                                                  |
-| `runtime.historyChars`, default 32,000 | Recent uncovered history in a new session's prompt                                |
-| `runtime.continuity`, default `{messages: 60, share: 0.6}` | How much of `historyChars` goes to recent conversation before the work tail |
-| Claude refresh hook                    | 12,000 bytes, then a file under `W/history/context-updates/`                      |
+| Limit                                                      | Behavior                                                                          |
+| ---------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `runtime.promptChars`, default 100,000                     | Total characters for `instructions` plus `prompt`                                 |
+| Standing instructions                                      | `max(2000, floor(promptChars * 0.6) - 4000)`, 56,000 by default, headers included |
+| Workspace and skill blocks                                 | 12,000 characters each, cut with a marker                                         |
+| Accounts section                                           | 2,000 characters                                                                  |
+| `runtime.historyChars`, default 32,000                     | Recent uncovered history in a new session's prompt                                |
+| `runtime.continuity`, default `{messages: 60, share: 0.6}` | How much of `historyChars` goes to recent conversation before the work tail       |
+| Claude refresh hook                                        | 12,000 bytes, then a file under `W/history/context-updates/`                      |
 
 Standing instructions first reserve up to 1,024 characters per source, then give spare room to `AGENTS.md` instructions before imports. An overlong source keeps its beginning and end with a marker pointing to the file.
 
