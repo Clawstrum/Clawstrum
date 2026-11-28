@@ -372,6 +372,11 @@ export class ContextRefresh {
     } else instructions += `\n\n${memoryContext(snapshot.memory)}`;
     return instructions;
   }
+  /** The sections that changed since the last delivery, as one CLAWSTRUM_CONTEXT_UPDATE. Unlike
+   * text(), never replaced by a pointer to a file. Empty when no section changed. */
+  update(snapshot: InstructionSnapshot, scope = 'lead'): string {
+    return snapshotUpdate(snapshot, this.snapshots.get(scope));
+  }
   text(snapshot: InstructionSnapshot, scope = 'lead', force = false): string {
     return hookContext(
       snapshotUpdate(snapshot, force ? undefined : this.snapshots.get(scope)),

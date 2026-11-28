@@ -3,8 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { createHash } from 'node:crypto';
 import { ProviderFailure, classifyError } from './accounts.js';
-import { ContextRefresh, REFRESH_PROTOCOL } from './instructions.js';
+import { ContextRefresh } from './instructions.js';
+import { writePrivate } from './files.js';
 import { packageRoot } from './apply.js';
 import { startHookRelay } from './hook-relay.js';
 import { researchHooks } from './research/hooks.js';
@@ -170,6 +172,47 @@ export function geminiLaunchEnv(
     ...clean,
     // Plugin secrets and any file-based token go here, not in the real home. A cluster node has no keyring.
     XDG_CONFIG_HOME: path.join(account.home, '.config'),
+  };
+}
+
+/**
+ * agy cuts the middle out of a user message above 191,582 bytes (measured 2026-11-28 with 200k and
+ * 300k messages: both kept exactly 191,582 bytes). The limit covers the whole prompt array, so
+ * splitting one message into several text blocks does not help (2 x 120k and 3 x 100k were cut the
+ * same way). We stay well under it.
+ */
+export const GEMINI_MESSAGE_LIMIT_BYTES = 150_000;
+
+function cutBytes(text: string, from: number, to: number): string {
+  const bytes = Buffer.from(text, 'utf8');
+  // Move both edges inward, off the middle of a multi-byte character, so the piece never grows.
+  while (from < bytes.length && (bytes[from]! & 0xc0) === 0x80) from++;
+  while (to > from && to < bytes.length && (bytes[to]! & 0xc0) === 0x80) to--;
+  return bytes.subarray(from, to).toString('utf8');
+}
+
+/**
+ * A message that fits agy's limit is sent as is. A longer one is written whole to a file in the
+ * workspace, and the message keeps its first and last parts (the user's own words come last) plus a
+ * line naming the file, so agy never cuts anything the model has not been told about.
+ */
+export function fitMessage(
+  text: string,
+  workspace: string,
+  limit = GEMINI_MESSAGE_LIMIT_BYTES,
+): { text: string; file?: string; bytes: number } {
+  const bytes = Buffer.byteLength(text, 'utf8');
+  if (bytes <= limit) return { text, bytes };
+  const hash = createHash('sha256').update(text).digest('hex');
+  const file = path.join(workspace, 'history', 'gemini-messages', `${hash}.txt`);
+  if (!fs.existsSync(file)) writePrivate(file, text);
+  const notice = `\n\n[CLAWSTRUM: the Antigravity CLI cuts messages over about 190,000 bytes, so the middle of this message (${bytes} bytes in all) is left out here. The complete message is in ${file} (SHA-256 ${hash}). Read that file before continuing work that depends on it.]\n\n`;
+  const head = Math.floor((limit - Buffer.byteLength(notice, 'utf8')) * 0.4);
+  const tail = limit - Buffer.byteLength(notice, 'utf8') - head;
+  return {
+    text: cutBytes(text, 0, head) + notice + cutBytes(text, bytes - tail, bytes),
+    file,
+    bytes,
   };
 }
 
@@ -532,8 +575,10 @@ export const geminiAcpProvider = {
     // Shell commands without a completion yet. agy reports one finishing only while a turn runs.
     const running = new Map<string, string>();
     const refresh = new ContextRefresh(r);
+    // Only the sections that changed: the full instructions are about 175,000 characters, and agy
+    // cuts the middle out of a message over 191,582 bytes.
     const contextUpdate = (snapshot: NonNullable<ReturnType<ContextRefresh['read']>>) =>
-      `CLAWSTRUM_CONTEXT_UPDATE\n${REFRESH_PROTOCOL}\nCurrent harness instructions and contextual MEMORY facts:\n${refresh.currentInstructions(snapshot)}`;
+      refresh.update(snapshot);
     const prompts: Promise<any>[] = [];
     // The last live input until agy echoes it.
     let steered = '';
@@ -839,14 +884,27 @@ export const geminiAcpProvider = {
         const delivered = snapshot ?? initial;
         if (delivered) refresh.delivered(delivered, sessionId);
       } else if (snapshot && refresh.changed(snapshot)) {
-        text = `${contextUpdate(snapshot)}\n\n${r.prompt}`;
+        const update = contextUpdate(snapshot);
+        if (update) text = `${update}\n\n${r.prompt}`;
         refresh.delivered(snapshot, sessionId);
       }
       r.onEvent({ type: 'ready' });
       const prompt = (body: string) => {
+        // agy cuts the middle out of a long message; keep the whole thing in a file instead.
+        const message = fitMessage(body, r.cwd);
+        if (message.file)
+          r.onEvent({
+            type: 'diagnostic',
+            detail: {
+              event: 'gemini_message_too_long',
+              bytes: message.bytes,
+              limit: GEMINI_MESSAGE_LIMIT_BYTES,
+              file: message.file,
+            },
+          });
         const sent = connection.request(
           'session/prompt',
-          { sessionId, prompt: [{ type: 'text', text: body }] },
+          { sessionId, prompt: [{ type: 'text', text: message.text }] },
           0,
         );
         prompts.push(sent);
