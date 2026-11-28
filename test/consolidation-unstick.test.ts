@@ -1,0 +1,250 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { fixture } from './helpers.js';
+import { Engine } from '../src/engine.js';
+import { ensureMemory, updateMemory, observeMemory } from '../src/memory.js';
+import { archiveRecord, historyPosition } from '../src/history.js';
+import { consolidateMemory, KEPT_WORK_MARKER } from '../src/consolidation.js';
+import {
+  ALERT_INTERVAL_MS,
+  STUCK_AFTER_MS,
+  stuckMaintenance,
+  trackMaintenance,
+} from '../src/maintenance-alert.js';
+import { MaintenanceDeferred } from '../src/maintenance-budget.js';
+
+const WORK = 'Job 7712331 is submitted. Artifact /tmp/result-7712331.csv.';
+function setup(t: any) {
+  const f = fixture(t);
+  ensureMemory(f.store, null);
+  ensureMemory(f.store, f.session.id);
+  updateMemory(f.store, f.session.id, { 'Current work': WORK });
+  f.store.exec(
+    'INSERT INTO metadata(key,value) VALUES(?,?)',
+    `consolidation:${f.session.id}:coverage`,
+    String(historyPosition(f.store, f.session.id)),
+  );
+  archiveRecord(f.store, {
+    id: 'long-source',
+    sessionId: f.session.id,
+    kind: 'user',
+    content: 'Complete source text. '.repeat(1000),
+    counted: true,
+  });
+  const key = `consolidation:${f.session.id}`;
+  const config = {
+    ...f.config.runtime.consolidation,
+    thresholdBytes: 1,
+    chunkChars: 2000,
+    maxChunksPerPass: 1,
+  };
+  const input = { store: f.store, sessionId: f.session.id, config, force: true };
+  const state = () =>
+    JSON.parse(
+      f.store.get<{ value: string }>('SELECT value FROM metadata WHERE key=?', key)!.value,
+    );
+  const setState = (patch: Record<string, unknown>) =>
+    f.store.exec(
+      'UPDATE metadata SET value=? WHERE key=?',
+      JSON.stringify({ ...state(), ...patch }),
+      key,
+    );
+  return { ...f, input, key, state, setState };
+}
+const dropping = async ({ prompt }: { prompt: string }) => {
+  const p = JSON.parse(prompt);
+  return JSON.stringify({
+    chunk: p.chunk,
+    sections: {
+      'Working understanding': 'Fact',
+      'Current work': 'Next step.',
+      'Research state': '',
+    },
+    sources: [],
+  });
+};
+const countOf = (text: string, needle: string) => text.split(needle).length - 1;
+
+test('a dropped work reference is kept on one line across chunks and never rejects', async (t) => {
+  const f = setup(t);
+  for (let round = 1; round <= 3; round++) {
+    assert.equal(await consolidateMemory({ ...f.input, call: dropping }), 'pending');
+    const saved = f.state();
+    assert.equal(saved.rejections, undefined, `round ${round}: no rejection`);
+    assert.equal(saved.blockedUntil, undefined);
+    assert.deepEqual(Object.keys(saved.keptWork).sort(), ['/tmp/result-7712331.csv', '7712331']);
+    assert.deepEqual(saved.protectedWork, {}, 'a kept reference is no longer required');
+    const work: string = saved.sections['Current work'];
+    assert.equal(countOf(work, KEPT_WORK_MARKER), 1, `round ${round}: one kept line`);
+    assert.equal(countOf(work, '7712331'), 2, 'job id once, and once inside the artifact path');
+    assert.match(work, /^Next step\./);
+  }
+});
+
+test('a model that keeps the kept line does not duplicate it', async (t) => {
+  const f = setup(t);
+  await consolidateMemory({ ...f.input, call: dropping });
+  const line = f.state().sections['Current work'];
+  await consolidateMemory({
+    ...f.input,
+    call: async ({ prompt }) => {
+      const p = JSON.parse(prompt);
+      assert.deepEqual(p.requiredWorkReferences, {});
+      return JSON.stringify({
+        chunk: p.chunk,
+        sections: { 'Working understanding': 'Fact', 'Current work': line, 'Research state': '' },
+        sources: [],
+      });
+    },
+  });
+  assert.equal(countOf(f.state().sections['Current work'], KEPT_WORK_MARKER), 1);
+});
+
+test('other validation failures still reject', async (t) => {
+  const f = setup(t);
+  await assert.rejects(
+    consolidateMemory({
+      ...f.input,
+      call: async ({ prompt }) => {
+        const p = JSON.parse(prompt);
+        return JSON.stringify({
+          chunk: p.chunk,
+          sections: { 'Working understanding': '', 'Current work': WORK, 'Research state': '' },
+          sources: ['unknown-source'],
+        });
+      },
+    }),
+    /invalid chunk coverage/,
+  );
+  assert.equal(f.state().rejections, 1);
+});
+
+test('a pass saved as blocked by a dropped reference resumes on the next run', async (t) => {
+  const f = setup(t);
+  await assert.rejects(
+    consolidateMemory({
+      ...f.input,
+      call: async ({ prompt }) => {
+        const p = JSON.parse(prompt);
+        return JSON.stringify({
+          chunk: p.chunk,
+          sections: { 'Working understanding': '', 'Current work': '', 'Research state': '' },
+          sources: ['unknown-source'],
+        });
+      },
+    }),
+  );
+  const saved = f.state();
+  f.setState({
+    rejections: 3,
+    rejectedCursor: saved.cursor,
+    rejectedOffset: saved.offset,
+    blockedUntil: Date.now() + 24 * 3600000,
+    blockedDelayMs: 24 * 3600000,
+    blockedRejections: 3,
+    lastError:
+      'Error: Consolidation dropped unresolved work reference /tmp/x; retain it verbatim or retrieve explicit resolution evidence. Native session retained',
+  });
+  // Blocked for another reason: the backoff still applies.
+  f.setState({ lastError: 'Error: Consolidation returned invalid chunk coverage' });
+  await assert.rejects(consolidateMemory({ ...f.input, call: dropping }), MaintenanceDeferred);
+  f.setState({
+    lastError:
+      'Error: Consolidation dropped unresolved work reference /tmp/x; retain it verbatim or retrieve explicit resolution evidence',
+  });
+  assert.equal(await consolidateMemory({ ...f.input, call: dropping }), 'pending');
+  const after = f.state();
+  assert.equal(after.blockedUntil, undefined);
+  assert.equal(after.rejections, undefined);
+  assert.ok(after.cursor > saved.cursor || after.offset > saved.offset, 'the position advanced');
+  assert.match(observeMemory(f.store, f.session.id).memory, /7712331/);
+});
+
+function blockedState(f: ReturnType<typeof setup>, lastError: string, stateId = 'state-1') {
+  f.store.exec(
+    'INSERT INTO metadata(key,value) VALUES(?,?)',
+    f.key,
+    JSON.stringify({
+      id: stateId,
+      phase: 'processing',
+      cursor: 5,
+      offset: 0,
+      rejections: 3,
+      blockedUntil: Date.now() + 3600000,
+      lastError,
+    }),
+  );
+}
+
+test('stuckMaintenance reports a blocked pass but not a dropped-reference block that will resume', async (t) => {
+  const f = setup(t);
+  f.store.exec('DELETE FROM metadata WHERE key=?', f.key);
+  const now = Date.now();
+  blockedState(f, 'Error: Consolidation dropped unresolved work reference /x; retain it verbatim');
+  assert.deepEqual(stuckMaintenance(f.store, now), []);
+  f.store.exec('DELETE FROM metadata WHERE key=?', f.key);
+  blockedState(f, 'Error: Consolidation returned invalid chunk coverage');
+  const found = stuckMaintenance(f.store, now);
+  assert.equal(found.length, 1);
+  assert.equal(found[0]!.reason, 'blocked');
+  assert.equal(found[0]!.channelId, '987654');
+});
+
+test('stuckMaintenance reports a pass whose cursor has not moved for 24 hours while history is waiting', async (t) => {
+  const f = setup(t);
+  f.store.exec('DELETE FROM metadata WHERE key=?', f.key);
+  f.store.exec(
+    'INSERT INTO metadata(key,value) VALUES(?,?)',
+    f.key,
+    JSON.stringify({ id: 's2', phase: 'processing', cursor: 1, offset: 0 }),
+  );
+  const t0 = Date.now();
+  trackMaintenance(f.store, t0);
+  assert.deepEqual(stuckMaintenance(f.store, t0 + STUCK_AFTER_MS - 1000), []);
+  const late = stuckMaintenance(f.store, t0 + STUCK_AFTER_MS + 1000);
+  assert.equal(late.length, 1);
+  assert.equal(late[0]!.reason, 'no_progress');
+  // A cursor move resets the clock.
+  f.store.exec(
+    'UPDATE metadata SET value=? WHERE key=?',
+    JSON.stringify({ id: 's2', phase: 'processing', cursor: 2, offset: 0 }),
+    f.key,
+  );
+  trackMaintenance(f.store, t0 + STUCK_AFTER_MS + 2000);
+  assert.deepEqual(stuckMaintenance(f.store, t0 + STUCK_AFTER_MS + 3000), []);
+  // A finished pass (saved state removed by the pass itself) is no longer listed.
+  f.store.exec('DELETE FROM metadata WHERE key=?', f.key);
+  assert.deepEqual(stuckMaintenance(f.store, t0 + 10 * STUCK_AFTER_MS), []);
+});
+
+test('the engine sends one notice per stuck pass, then at most one per 24 hours', async (t) => {
+  const f = setup(t);
+  const alertSession = f.store.ensureSession('111222');
+  f.config.runtime.maintenance.alertChannelId = '111222';
+  f.store.exec('DELETE FROM metadata WHERE key=?', f.key);
+  blockedState(f, 'Error: Consolidation returned invalid chunk coverage; copy chunk abc');
+  const engine = new Engine(f.config, f.store, { claude: {} as any, codex: {} as any });
+  const notices = () =>
+    f.store.all<Record<string, unknown>>(
+      "SELECT * FROM outbox WHERE dedupe_key LIKE 'maintenance-alert:%'",
+    );
+  const check = (at: number) => (engine as any).checkStuckMaintenance(at);
+  const t0 = Date.now();
+  check(t0);
+  assert.equal(notices().length, 1);
+  const text = JSON.stringify(notices()[0]);
+  assert.match(text, /987654/);
+  assert.match(text, /invalid chunk coverage/);
+  assert.match(text, /stuck for/);
+  assert.equal(notices()[0]!.session_id, alertSession.id);
+  // Checked again soon after, and after the engine's own check interval: still one notice.
+  check(t0 + 60000);
+  check(t0 + 12 * 3600000);
+  assert.equal(notices().length, 1);
+  check(t0 + ALERT_INTERVAL_MS + 1000);
+  assert.equal(notices().length, 2);
+  // With no alert channel configured nothing is sent.
+  f.config.runtime.maintenance.alertChannelId = '';
+  check(t0 + 3 * ALERT_INTERVAL_MS);
+  assert.equal(notices().length, 2);
+});

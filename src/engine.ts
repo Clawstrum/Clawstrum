@@ -15,7 +15,19 @@ import { memoryReviewDue, memoryReviewKey, requestMemoryReview } from './memory-
 import { ResearchWorkers } from './research/workers.js';
 import { ClusterMonitor } from './research/cluster.js';
 import { WorkAloneMonitor, workAloneActive } from './work-alone.js';
-import { consolidateMemory, consolidationCoverage } from './consolidation.js';
+import {
+  consolidateMemory,
+  consolidationCoverage,
+  consolidationDroppedReferenceBlock,
+} from './consolidation.js';
+import {
+  ALERT_CHECK_INTERVAL_MS,
+  alertStateKey,
+  alertText,
+  dueAlerts,
+  stuckMaintenance,
+  trackMaintenance,
+} from './maintenance-alert.js';
 import { consolidationRequestKey } from './compaction.js';
 import { ensureMemory } from './memory.js';
 import { archiveProviderRecord, archiveRecord, historyBytes } from './history.js';
@@ -668,7 +680,60 @@ export class Engine {
     this.researchWorkers.tick();
     // Admit user turns and delegated work first; consolidation uses only idle capacity.
     this.scheduleConsolidation(now);
+    this.checkStuckMaintenance(now);
     if (!this.draining && this.maintenanceAvailable(now)) this.groupReviews.tick(now);
+  }
+  private lastStuckCheck = 0;
+  /** Tell the alert channel when a memory pass is blocked or has stopped moving. A pass blocked on
+   * a dropped work reference once went unnoticed for two months because the block only wrote a
+   * history record. At most one notice per pass per 24 hours, bundled into one message. */
+  private checkStuckMaintenance(now: number): void {
+    if (this.draining || this.stopping || now - this.lastStuckCheck < ALERT_CHECK_INTERVAL_MS)
+      return;
+    this.lastStuckCheck = now;
+    try {
+      trackMaintenance(this.store, now);
+      const channelId = this.config.runtime.maintenance.alertChannelId;
+      if (!channelId) return;
+      const target = this.store.get<{ id: string }>(
+        'SELECT id FROM sessions WHERE channel_id=?',
+        channelId,
+      );
+      if (!target) return;
+      const due = dueAlerts(this.store, stuckMaintenance(this.store, now), now);
+      if (!due.length) return;
+      const names = (id: string) => {
+        try {
+          return (
+            this.store.get<{ name: string | null }>(
+              'SELECT name FROM group_channels WHERE channel_id=? AND name IS NOT NULL LIMIT 1',
+              id,
+            )?.name ?? undefined
+          );
+        } catch {
+          return undefined;
+        }
+      };
+      const text = alertText(due, names);
+      this.store.transaction(() => {
+        this.store.notice(target.id, text, `maintenance-alert:${now}`);
+        for (const item of due)
+          this.store.exec(
+            'INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+            alertStateKey(item.key),
+            JSON.stringify({ at: now, reason: item.reason, stuckMs: item.stuckMs }),
+          );
+        archiveRecord(this.store, {
+          id: `maintenance-alert:${now}:${randomUUID()}`,
+          sessionId: target.id,
+          kind: 'maintenance_alert',
+          content: { items: due, text },
+        });
+      });
+    } catch (error) {
+      // A failing check must never stop the engine tick; the next interval tries again.
+      console.error(`maintenance alert check failed: ${String(error)}`);
+    }
   }
   private failureNotice(
     run: Run,
@@ -848,8 +913,18 @@ export class Engine {
         this.store.get<{ value: string }>('SELECT value FROM metadata WHERE key=?', retryStateKey)
           ?.value ?? '{}',
       );
-      if (Math.max(this.consolidationRetry.get(retryKey) ?? 0, retryState.retryAt ?? 0) > now)
-        continue;
+      if (Math.max(this.consolidationRetry.get(retryKey) ?? 0, retryState.retryAt ?? 0) > now) {
+        // A pass saved as blocked only by a dropped work reference no longer fails for it; drop the
+        // old backoff so it resumes now instead of after up to 24 hours.
+        if (!review && consolidationDroppedReferenceBlock(this.store, sessionId)) {
+          this.consolidationRetry.delete(retryKey);
+          this.store.exec(
+            'INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+            retryStateKey,
+            JSON.stringify({ failures: 0, retryAt: 0 }),
+          );
+        } else continue;
+      }
       if (this.consolidationWorkers.size >= this.config.runtime.maintenance.maxConcurrent) break;
       const maintenanceConfig = review
         ? this.config.runtime.memoryReview
