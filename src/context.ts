@@ -273,7 +273,8 @@ export function conversationLeadIn(
     if (row.kind === 'assistant' && text === previous) continue;
     if (row.kind === 'assistant') previous = text;
     if (text.length > MAX_CONTINUITY_MESSAGE_CHARS)
-      text = text.slice(0, MAX_CONTINUITY_MESSAGE_CHARS) + ' [message truncated; read it with history]';
+      text =
+        text.slice(0, MAX_CONTINUITY_MESSAGE_CHARS) + ' [message truncated; read it with history]';
     const line = JSON.stringify({ at: localStamp(row.created_at, timeZone), author, text });
     // Always keep the newest message, even if it alone exceeds the budget.
     if (lines.length && used + line.length + 1 > budget) break;

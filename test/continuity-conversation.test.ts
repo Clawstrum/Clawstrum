@@ -35,6 +35,9 @@ function setup(t: any) {
       { decided: false, text: '' },
       'UTC',
       '',
+      true,
+      false,
+      '',
       continuity,
     );
   return { f, add, person, build };
@@ -76,7 +79,11 @@ test('CLAWSTRUM_QUIET replies, wake records and empty messages are skipped', (t)
   add('assistant', 'real answer');
   add('assistant', 'CLAWSTRUM_QUIET');
   add('assistant', '   ');
-  add('user', { author: 'Clawstrum research monitor', text: 'Harness-generated wake', attachments: [] });
+  add('user', {
+    author: 'Clawstrum research monitor',
+    text: 'Harness-generated wake',
+    attachments: [],
+  });
   add('task', { author: 'Clawstrum research monitor', text: 'task wake' });
   const text = leadIn(build().prompt);
   assert.match(text, /real question/);
