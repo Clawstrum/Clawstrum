@@ -193,6 +193,15 @@ const schema = z
           )
           .default([]),
         historyChars: z.number().int().min(2000).max(200000).default(32000),
+        // What a new native session starts with: the last `messages` person messages and sent
+        // replies, taking at most `share` of historyChars. The rest is the raw tool/activity tail.
+        continuity: z
+          .object({
+            messages: z.number().int().min(0).max(500).default(60),
+            share: z.number().min(0).max(1).default(0.6),
+          })
+          .strict()
+          .default({ messages: 60, share: 0.6 }),
         attachmentMaxBytes: z
           .number()
           .int()
