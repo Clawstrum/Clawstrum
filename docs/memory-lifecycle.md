@@ -59,7 +59,7 @@ Three passes keep memory in step with the history. They run on your subscription
 - Daily consolidation runs once a day, at the first idle moment after 4:00 local time by default, for each channel with new history and once for the shared file. It rereads the new conversation, notes and claims (not raw tool output), writes what it learned as dated rules under `#### Reusable knowledge`, and keeps the rest of the memory section complete. It never deletes a line only to save space. For a channel with a large backlog it reads only the newest 8 chunks and records the skipped range, which stays in history.
 - A compaction merge runs after Claude Code or Codex shortens its own context. Afterwards Clawstrum gives the agent its current instructions and memory again. On Claude, it archives the transcript first and puts the compaction summary into `### Last compaction summary`. At the next idle moment the merge folds it into the other sections, and the next turn starts a fresh session from `AGENTS.md`. Codex gives no summary text, so there the merge reads the new history instead.
 
-Every proposal is checked before it is written: each change must cite a history record, open jobs and file paths in Current work can't disappear without a record that resolves them, and the file must still be at the revision the pass read. A rejected proposal gets two retries. After three rejected passes at the same point, passes pause for six hours, doubling up to 24.
+Every proposal is checked before it is written: each change must cite a history record, the file must still be at the revision the pass read. A rejected proposal gets two retries. After three rejected passes at the same point, passes pause for six hours, doubling up to 24. A job id, path or URL in Current work that the model drops without a record that resolves it does not count as a rejection: the harness keeps it verbatim on one `Older work references kept by the memory pass (not checked as resolved): ...` line at the end of Current work, rebuilt on each commit so it never grows or repeats, and stops requiring it. A pass saved as blocked only by a dropped reference resumes on the next run.
 
 To check that the passes run: a finished consolidation logs `consolidation_completed` and a deferred or failed one `consolidation_deferred`. Memory review logs `memory_review_completed` or `memory_review_deferred`. A rejected proposal logs `consolidation_rejected` or `memory_review_rejected`.
 
@@ -73,6 +73,8 @@ To check that the passes run: a finished consolidation logs `consolidation_compl
 
 `clawstrum maintenance status` shows what is used and when the next call can start. To stop all background passes, set `runtime.maintenance.maxCallsPerDay` and `runtime.consolidation.daily.maxCallsPerDay` to 0. History and compaction handling keep working.
 
+A pass that is blocked, or whose position has not moved for 24 hours while newer history exists, is listed as `maintenance_blocked` in `clawstrum performance` health warnings and in the dashboard post "Memory maintenance health". When `runtime.maintenance.alertChannelId` is set, the engine posts one notice there naming the channel, how long it has been stuck and the last error, then at most one per pass per 24 hours.
+
 ## Configuration
 
 ```json
@@ -83,7 +85,8 @@ To check that the passes run: a finished consolidation logs `consolidation_compl
       "minIntervalMs": 1800000,
       "maxConcurrent": 1,
       "requestedReserve": 6,
-      "scanIntervalMs": 60000
+      "scanIntervalMs": 60000,
+      "alertChannelId": ""
     },
     "consolidation": {
       "enabled": true,
