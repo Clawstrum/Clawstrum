@@ -218,6 +218,72 @@ export function skillCatalog(skills: SkillEntry[], catalogFile: string): string 
       : `Descriptions are in ${catalogFile}; none have been discarded.`)
   );
 }
+/** Defaults for runtime.continuity: the newest 60 person messages/replies, up to 60% of historyChars. */
+export const DEFAULT_CONTINUITY = { messages: 60, share: 0.6 };
+const MAX_CONTINUITY_MESSAGE_CHARS = 4000;
+
+/**
+ * The recent chat for a new native session: what the person said and what was actually sent back,
+ * oldest first. Tool and activity records are left to the raw tail, because 100 of them can cover
+ * a few hours and contain no chat at all. Messages already consolidated into memory are included:
+ * the person experiences the conversation, not the consolidation boundary.
+ */
+export function conversationLeadIn(
+  store: Store,
+  sessionId: string,
+  skipped: [number, number][],
+  timeZone: string,
+  continuity: { messages: number; share: number },
+  historyLimit: number,
+): { text: string; ids: Set<string>; count: number } {
+  const ids = new Set<string>();
+  const budget = Math.floor(historyLimit * continuity.share);
+  if (continuity.messages <= 0 || budget <= 0) return { text: '', ids, count: 0 };
+  const rows = store.all<{ id: string; kind: string; content: string; created_at: number }>(
+    `SELECT id,kind,content,created_at FROM history_records WHERE session_id=? AND kind IN ('user','assistant')${skipped.map(() => ' AND seq NOT BETWEEN ? AND ?').join('')} ORDER BY seq DESC LIMIT ?`,
+    sessionId,
+    ...skipped.flat(),
+    // Quiet replies and notices are dropped below; read extra so they do not shrink the window.
+    continuity.messages * 4,
+  );
+  const lines: string[] = [];
+  let used = 0;
+  let previous = '';
+  for (const row of rows) {
+    if (lines.length >= continuity.messages) break;
+    let author = 'assistant';
+    let text = row.content;
+    if (row.kind === 'user') {
+      try {
+        const parsed = JSON.parse(row.content) as { author?: string; text?: string } | null;
+        // Archived inbound is {"author","text","attachments"}; anything else is kept as written.
+        if (parsed && typeof parsed === 'object' && typeof parsed.text === 'string') {
+          author = parsed.author || 'user';
+          text = parsed.text;
+        }
+      } catch {
+        author = 'user';
+      }
+      // Scheduled-task and monitor wakes are harness records, not something the person said.
+      if (/^Clawstrum /i.test(author)) continue;
+    }
+    text = text.trim();
+    if (!text || /^CLAWSTRUM_QUIET\b/.test(text)) continue;
+    // send_message and the final result are both archived, so a reply can appear twice in a row.
+    if (row.kind === 'assistant' && text === previous) continue;
+    if (row.kind === 'assistant') previous = text;
+    if (text.length > MAX_CONTINUITY_MESSAGE_CHARS)
+      text =
+        text.slice(0, MAX_CONTINUITY_MESSAGE_CHARS) + ' [message truncated; read it with history]';
+    const line = JSON.stringify({ at: localStamp(row.created_at, timeZone), author, text });
+    // Always keep the newest message, even if it alone exceeds the budget.
+    if (lines.length && used + line.length + 1 > budget) break;
+    lines.push(line);
+    used += line.length + 1;
+    ids.add(row.id);
+  }
+  return { text: lines.reverse().join('\n'), ids, count: lines.length };
+}
 export function buildContext(
   store: Store,
   session: Session,
@@ -238,6 +304,8 @@ export function buildContext(
   workAlone = false,
   /** Accounts section for the instructions, built by accountsSection (account-context.ts). */
   accountsNote = '',
+  /** How much recent conversation a new native session starts with (runtime.continuity). */
+  continuity: { messages: number; share: number } = DEFAULT_CONTINUITY,
 ) {
   messages = messages.filter((m) => m.status !== 'done');
   const metrics: Array<{
@@ -359,6 +427,16 @@ export function buildContext(
   if (!resume) {
     const coverage = consolidationCoverage(store, session.id);
     const skipped = refusedRanges(store, session.id);
+    const conversation = conversationLeadIn(
+      store,
+      session.id,
+      skipped,
+      timeZone,
+      continuity,
+      historyLimit,
+    );
+    // Person messages and replies belong to part 1; the raw tail then holds only work records.
+    const conversationOn = continuity.messages > 0 && continuity.share > 0;
     const history = store
       .all<{
         id: string;
@@ -367,7 +445,7 @@ export function buildContext(
         seq: number;
         created_at: number;
       }>(
-        `SELECT id,kind,content,seq,created_at FROM history_records WHERE session_id=? AND seq>? AND (bytes>0 OR kind IN ('partial','activity','assistant','interrupted','handoff'))${skipped.map(() => ' AND seq NOT BETWEEN ? AND ?').join('')} ORDER BY seq DESC LIMIT 100`,
+        `SELECT id,kind,content,seq,created_at FROM history_records WHERE session_id=? AND seq>? AND (bytes>0 OR kind IN ('partial','activity','assistant','interrupted','handoff'))${conversationOn ? " AND kind NOT IN ('user','assistant')" : ''}${skipped.map(() => ' AND seq NOT BETWEEN ? AND ?').join('')} ORDER BY seq DESC LIMIT 100`,
         session.id,
         coverage,
         ...skipped.flat(),
@@ -385,7 +463,13 @@ export function buildContext(
       )
       .join('\n');
     // This is explicitly a bounded continuation, never advertised as the full history archive.
-    leadIn = `New native session. Current AGENTS.md memory is in the native instructions; uncovered continuation follows. Older/full records remain in the history archive.\nRecent uncovered records (bounded; use history to read the full interval):\n${fit('continuation', undefined, transcript, historyLimit, 'tail')}`;
+    const workBudget = Math.max(0, historyLimit - conversation.text.length);
+    leadIn =
+      'New native session. Current AGENTS.md memory is in the native instructions. Older/full records remain in the history archive.\n' +
+      (conversation.text
+        ? `Part 1 of 2, recent conversation (the last ${conversation.count} person messages and replies sent, oldest first; includes messages already consolidated into memory):\n${conversation.text}\n`
+        : '') +
+      `Part ${conversation.text ? '2 of 2' : '1 of 1'}, recent work. Recent uncovered records (tool and activity output after the last consolidation; bounded; use history to read the full interval):\n${workBudget >= 200 ? fit('continuation', undefined, transcript, workBudget, 'tail') : '[no room left in the history budget; use history]'}`;
     const refusedInputs = refusedNote(store, session.id, coverage);
     if (refusedInputs) leadIn += `\n${refusedInputs}`;
   }
