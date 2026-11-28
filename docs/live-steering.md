@@ -14,7 +14,7 @@ Steering is on for every Claude, Codex and Gemini lead run, including scheduled 
 ## Limits
 
 - While you type, Clawstrum waits up to a ceiling before it passes the message on, as it does before a turn starts.
-- Each injection carries at most 20 messages, each with its ID, author, send time in `runtime.timezone` and full text. The whole batch must fit in `runtime.promptChars` (default 100,000 characters). A first message too long for that waits for the next run instead of being cut.
+- Each injection carries at most 20 messages, each with its ID, author, send time in `runtime.timezone` and full text. The whole batch must fit in `runtime.promptChars` (default 400,000 characters). A first message too long for that waits for the next run instead of being cut.
 - A message queued behind an older retry, a retry batch or a message with a file waits too. Later text can't jump ahead of it.
 - A correction sent before the final reply runs under the current run's time limit. A new request accepted after the final reply gets a fresh time limit.
 - In a scheduled run, an accepted message makes the run interactive, but the task's own limits still apply. If they run out, unanswered messages go back to the normal queue.

@@ -26,7 +26,7 @@
     "silenceTimeoutMs": 600000,
     "turnTimeoutMs": 7200000,
     "abortGraceMs": 3000,
-    "promptChars": 100000,
+    "promptChars": 400000,
     "slowRetryMs": 300000,
     "quotaWarningThreshold": 0.9,
     "blockedVersions": [],
