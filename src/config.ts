@@ -97,7 +97,7 @@ const schema = z
         // How long streaming Claude input stays open after background work settles, so a turn
         // the CLI starts to deliver a task notification is not cut off (see turn-stream.ts).
         inputReleaseGraceMs: z.number().int().min(0).max(60000).default(10000),
-        promptChars: z.number().int().min(8000).max(1000000).default(100000),
+        promptChars: z.number().int().min(8000).max(1000000).default(400000),
         unknownQuotaCooldownMs: z.number().int().min(1000).default(900000),
         proactiveThreshold: z.number().min(0).max(1).default(0.95),
         quotaWarningThreshold: z.number().min(0).max(1).default(0.9),
