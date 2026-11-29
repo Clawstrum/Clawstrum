@@ -110,7 +110,7 @@ test('defaults: daily pass on at 4 local hours with 120 calls, byte trigger off,
   });
   assert.equal(config.runtime.consolidation.thresholdBytes, 0);
   assert.equal(config.runtime.memoryReview.intervalMs, 0);
-  assert.equal(config.runtime.maintenance.maxCallsPerDay, 24);
+  assert.equal(config.runtime.maintenance.maxCallsPerDay, 96);
   assert.throws(
     () =>
       configSchema.parse({
