@@ -150,11 +150,11 @@ Old `research.consolidator.enabled`, `models` and `effort` values still apply un
 | `voice.asrDir`  | `asr`     | Directory with the speech model                           |
 | `voice.script`  | unset     | Transcription script. Unset uses `scripts/transcribe.py`  |
 
-| Field                 | Default | Meaning                                                              |
-| --------------------- | ------- | -------------------------------------------------------------------- |
-| `voice.speak.enabled` | `false` | Give the agent the `send_voice` tool: a spoken Discord voice message |
-| `voice.speak.voice`   | `Toby`  | Voice name from Phonon's catalog                                     |
-| `voice.speak.script`  | unset   | Speaker script. Unset uses `scripts/speak.py`                        |
+| Field                 | Default | Meaning                                                               |
+| --------------------- | ------- | --------------------------------------------------------------------- |
+| `voice.speak.enabled` | `false` | Give the agent the `send_voice` tool: a spoken Discord voice message  |
+| `voice.speak.voice`   | `Toby`  | Voice name from Phonon's catalog; `scripts/speak.py --list` shows all |
+| `voice.speak.script`  | unset   | Speaker script. Unset uses `scripts/speak.py`                         |
 
 Spoken replies use `voice.python` and `voice.asrDir` too. Speaking back to voice notes needs `voice.enabled` too. `scripts/install-voice.sh` installs both models. See [voice notes](customize.md#voice-notes) and [spoken replies](customize.md#spoken-replies).
 

@@ -90,7 +90,7 @@ Off by default. When on, the agent gets a `send_voice` tool: when you send a voi
 PYTHON=python3 scripts/install-voice.sh   # the same installer, ~120 MB more; VOICE=Name prefetches another voice
 ```
 
-Then add `"voice": { "enabled": true, "python": "python3", "speak": { "enabled": true, "voice": "Toby" } }` to `config.json` and restart. `voice` is a name from Phonon's catalog (`voices.jsonl` in the Hugging Face repo `gradium/phonon-voices`, 37 English voices); a name not downloaded yet is fetched on first use. `speak.script` replaces the bundled speaker.
+Then add `"voice": { "enabled": true, "python": "python3", "speak": { "enabled": true, "voice": "Toby" } }` to `config.json` and restart. `voice` is a name from Phonon's catalog (`voices.jsonl` in the Hugging Face repo `gradium/phonon-voices`, 37 English voices); a name not downloaded yet is fetched on first use. `python3 scripts/speak.py --list --asr-dir H/asr --lang en` prints the voices (name, gender, age, locale, description), and onboarding plays four samples so you can pick one. `speak.script` replaces the bundled speaker.
 
 Speech is made about 3 times faster than real time on one core (a 30 s reply took about 10 s on a cluster login node), using up to four cores like the transcriber. On x86 the model needs a CPU with AVX2; without it the installer says so and voice notes still work.
 

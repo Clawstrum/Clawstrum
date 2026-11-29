@@ -1,6 +1,7 @@
 """Text -> Discord voice message, for src/voice.ts (the send_voice tool). Phonon 31m (ptts) on CPU.
 
 speak.py --out FILE.ogg --asr-dir DIR [--voice NAME] < text
+speak.py --list --asr-dir DIR [--lang en]    one voice per line: name, gender, age, locale, first sentence
 Encodes OGG/Opus 48 kHz mono through PyAV. Prints one JSON line: path, duration_secs, waveform (base64 of <= 256
 loudness bytes, what Discord draws), synth_s.
 
@@ -42,18 +43,48 @@ def waveform(pcm, dur):
     return base64.b64encode(amp.tobytes()).decode()
 
 
+def voice_lines(rows, lang=None):
+    """One line per catalog voice: name, gender, age, locale, first sentence of the description."""
+    out = []
+    for r in rows:
+        if lang and r.get('language') != lang:
+            continue
+        first = (r.get('description') or '').strip().split('. ')[0].rstrip('.')
+        out.append(' | '.join([r['name'], r.get('gender') or '-', r.get('age') or '-', r.get('locale') or '-', first]))
+    return out
+
+
+def catalog_rows(ptts):
+    import glob, re
+    # catalog_voices() downloads the catalog (voices.jsonl) into the HF cache if it is missing, and nothing else
+    ptts.catalog_voices()
+    rev = re.search(r'@([0-9a-f]+)$', ptts.DEFAULT_VOICE_CATALOG)
+    snaps = os.path.join(os.environ['HF_HOME'], 'hub', 'models--gradium--phonon-voices', 'snapshots')
+    paths = glob.glob(os.path.join(snaps, (rev.group(1) if rev else '*'), 'voices.jsonl')) or glob.glob(os.path.join(snaps, '*', 'voices.jsonl'))
+    if not paths:
+        sys.exit('speak.py: voices.jsonl not found in the cache')
+    with open(paths[0]) as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--out', required=True)
+    ap.add_argument('--out')
     ap.add_argument('--asr-dir', required=True)
+    ap.add_argument('--list', action='store_true', help='print the catalog voices, one per line, and exit')
+    ap.add_argument('--lang', help='with --list: only this language, for example en')
     ap.add_argument('--voice', default='Toby')
     # Phonon's duration_delta conditioner; negative is faster. -0.25 is about 15 % faster than 0 and stays
     # word-perfect through Parakeet; past -0.5 the length stops shrinking.
     ap.add_argument('--pace', type=float, default=-0.25)
     a = ap.parse_args()
-    text = sys.stdin.read().strip()
-    if not text:
-        sys.exit('speak.py: no text on stdin')
+    if not a.list and not a.out:
+        ap.error('--out is required unless --list is given')
+    text = ''
+    if not a.list:
+        text = sys.stdin.read().strip()
+        if not text:
+            sys.exit('speak.py: no text on stdin')
 
     sys.path.insert(0, os.path.join(a.asr_dir, 'py'))
     os.environ.setdefault('HF_HOME', os.path.join(a.asr_dir, 'hf'))
@@ -61,6 +92,10 @@ def main():
     os.environ.setdefault('RAYON_NUM_THREADS', str(threads))
     os.environ.setdefault('OMP_NUM_THREADS', str(threads))
     import ptts
+
+    if a.list:
+        print('\n'.join(voice_lines(catalog_rows(ptts), a.lang)))
+        return
 
     t0 = time.perf_counter()
     tts = ptts.TTS(lang='en', conditions={'duration_delta': a.pace})
