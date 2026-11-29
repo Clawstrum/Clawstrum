@@ -979,7 +979,7 @@ export class Discord {
     if (shared && !this.addressesMe(message)) {
       const hasVoice = attachments.some(isVoice);
       let named = false;
-      if (hasVoice && this.config.voice.enabled) {
+      if (hasVoice && this.config.voice.enabled && !message.author.bot) {
         // Its words are the message: hear it first, then check whether it names this bot.
         if (this.store.get('SELECT 1 FROM history_records WHERE id=?', `inbound:${message.id}`))
           return;

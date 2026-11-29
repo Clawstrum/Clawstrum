@@ -131,6 +131,23 @@ test('a voice note that does not name this bot is held with its transcript', asy
   }
 });
 
+test('a voice message from another bot is held, not transcribed and not answered', async (t) => {
+  const { discord, send, inbound } = setup(t);
+  try {
+    await send('here', { bot: true, author: 'WREN' });
+    // Its words would name this bot, so a transcription would make it answer.
+    await send('', { bot: true, author: 'WREN', audio: 'Rook, are you there?' });
+    assert.equal(inbound().length, 0);
+    await send('Rook, status?');
+    const rows = inbound();
+    assert.equal(rows.length, 1);
+    assert.match(rows[0].content, /WREN: \[voice note, not transcribed\]\n/);
+    assert.doesNotMatch(rows[0].content, /are you there/);
+  } finally {
+    await discord.close();
+  }
+});
+
 test('a held voice note whose transcription fails, or with voice off, gets a placeholder', async (t) => {
   for (const voiceOn of [true, false]) {
     const { discord, send, inbound } = setup(t, voiceOn);
