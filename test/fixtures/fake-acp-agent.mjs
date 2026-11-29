@@ -216,6 +216,14 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   if (scenario === 'max_tokens') return send({ id: m.id, result: { stopReason: 'max_tokens' } });
   if (scenario === 'max_turn_requests')
     return send({ id: m.id, result: { stopReason: 'max_turn_requests' } });
+  if (scenario === 'quotatext') {
+    // agy's real behavior: the spent quota arrives as the agent's own message and a normal end_turn.
+    chunk(
+      sid,
+      '⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h48m12s.',
+    );
+    return send({ id: m.id, result: { stopReason: 'end_turn', usage } });
+  }
   if (scenario === 'quota')
     return send({
       id: m.id,
