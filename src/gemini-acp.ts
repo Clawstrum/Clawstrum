@@ -234,6 +234,29 @@ export function acpFailure(error: AcpRpcError): ProviderFailure {
   return classifyError(message);
 }
 
+/**
+ * agy reports a spent quota as an ordinary agent message ("⚠ Individual quota reached. ... Resets in
+ * 2h48m5s."), with stopReason end_turn and no RPC error. Recognise that whole reply so it is raised as
+ * a quota failure (account cooldown until the reset, next account, input kept) and never shown as an
+ * answer. Only a short reply counts: a long answer that merely mentions a quota is not a notice.
+ */
+export function quotaNotice(text: string, now = Date.now()): ProviderFailure | undefined {
+  const message = text.trim();
+  if (!message || message.length > 600) return undefined;
+  const startsLikeNotice = /^\W*Individual quota reached/i.test(message);
+  // The reset clause closes the notice: "Resets in 2h48m12s." A sentence that only mentions one
+  // ("it resets in 3h tomorrow") is not the notice.
+  const reset = /Resets in\s+(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?\s*\.?\s*$/i.exec(
+    message,
+  );
+  const seconds = reset
+    ? Number(reset[1] ?? 0) * 3600 + Number(reset[2] ?? 0) * 60 + Number(reset[3] ?? 0)
+    : 0;
+  const mentionsQuota = /\bquota (reached|exceeded)\b/i.test(message);
+  if (!startsLikeNotice && !(mentionsQuota && seconds > 0)) return undefined;
+  return new ProviderFailure('quota', message, seconds > 0 ? now + seconds * 1000 : undefined);
+}
+
 /** One local stdio connection. The agent may also send requests to us (permission, file access). */
 export class AcpConnection {
   readonly child: ChildProcessWithoutNullStreams;
@@ -646,7 +669,8 @@ export const geminiAcpProvider = {
                 const text = textOf(u.content);
                 segment += text;
                 allText += text;
-                if (Date.now() - lastPartialAt >= 1000) {
+                // A quota notice is not an answer: keep it out of the partial stream (and history).
+                if (Date.now() - lastPartialAt >= 1000 && !quotaNotice(allText)) {
                   lastPartialAt = Date.now();
                   r.onEvent({ type: 'partial', detail: text });
                 }
@@ -1021,6 +1045,8 @@ export const geminiAcpProvider = {
           );
       }
       const final = (lastSegment || allText).trim();
+      const exhausted = quotaNotice(final) ?? quotaNotice(allText);
+      if (exhausted) throw exhausted;
       if (earlier && final)
         r.onEvent({ type: 'result_text', detail: { text: earlier, final: false } });
       r.onEvent({ type: 'partial', detail: final || earlier });
