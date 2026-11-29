@@ -423,6 +423,9 @@ export interface ConsolidationCall {
   instructions: string;
   signal: AbortSignal;
   id: string;
+  /** False for the first model call of this run (starting a pass is paced); true for every later
+   * call of the same run, so a running pass is not interrupted by the pacing interval. */
+  continuation: boolean;
 }
 /** A resumable full-coverage pass. No total-history cap; per-request limits partition, never sample.
  * An incomplete/failed pass leaves coverage and the native session untouched. */
@@ -656,6 +659,7 @@ export async function consolidateMemory(input: {
   input.signal?.addEventListener('abort', abort, { once: true });
   if (input.signal?.aborted) abort();
   const initialChunks = state.processed;
+  let calledThisRun = false;
   let rejectedChunk: string | undefined;
   const deadline = new Error('Consolidation pass time budget reached; progress is saved');
   const timer = setTimeout(() => controller.abort(deadline), config.timeoutMs);
@@ -961,7 +965,9 @@ export async function consolidateMemory(input: {
             CONSOLIDATION_INSTRUCTIONS +
             (review ? MEMORY_REVIEW_INSTRUCTIONS : daily ? DAILY_CONSOLIDATION_INSTRUCTIONS : ''),
           signal: controller.signal,
+          continuation: calledThisRun,
         });
+        calledThisRun = true;
         archiveRecord(store, {
           id: `${review ? 'memory-review' : 'consolidation'}-attempt:${attempt}`,
           sessionId,

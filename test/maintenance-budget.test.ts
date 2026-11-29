@@ -265,7 +265,7 @@ test('maintenance pacing survives restart, spans roles and never charges deferre
   }
 });
 
-test('pacing defers consolidation repairs before a second provider call and retains native history', async (t) => {
+test('a running pass repairs at once, a new pass start is still paced, and native history is retained', async (t) => {
   const f = fixture(t);
   ensureMemory(f.store, null);
   ensureMemory(f.store, f.session.id);
@@ -290,15 +290,60 @@ test('pacing defers consolidation repairs before a second provider call and reta
   try {
     engine.tick();
     await Promise.all([...engine.consolidations]);
-    assert.equal(calls, 1);
+    // The repair calls of the pass already running are not paced.
+    const firstRun = calls;
+    assert.ok(firstRun > 1, `repair calls follow the first call at once (got ${firstRun})`);
     engine.tick();
     await Promise.all([...engine.consolidations]);
-    assert.equal(calls, 1);
-    assert.equal(maintenanceBudget(f.store, 24).used, 1);
+    // Starting the next pass one tick later is paced: no new call.
+    assert.equal(calls, firstRun);
+    assert.equal(maintenanceBudget(f.store, 24).used, firstRun);
     assert.equal(consolidationCoverage(f.store, f.session.id), 0);
     assert.equal(f.store.session(f.session.id).remote_id, 'keep-native');
     assert.ok(f.store.get('SELECT id FROM history_records WHERE id=?', 'paced-source'));
   } finally {
     await engine.stop();
   }
+});
+
+test('pacing spaces out the start of a pass; a continuation call of a running pass skips it but keeps the cap and the reserve', (t) => {
+  const f = fixture(t),
+    now = Date.now(),
+    pace = 600000;
+  reserveMaintenanceCall(f.store, 10, 'consolidator', now, pace, { reserve: 2 });
+  // A new pass start one second later is paced.
+  assert.throws(
+    () => reserveMaintenanceCall(f.store, 10, 'consolidator', now + 1000, pace, { reserve: 2 }),
+    /pacing interval/,
+  );
+  // The 2nd call of the pass already running goes through at once.
+  reserveMaintenanceCall(f.store, 10, 'consolidator', now + 1000, pace, {
+    reserve: 2,
+    continuation: true,
+  });
+  assert.equal(maintenanceBudget(f.store, 10, now + 1000).used, 2);
+  // The next pass start is spaced from the last call, continuation or not.
+  assert.equal(
+    maintenanceBudget(f.store, 10, now + 2000, pace, { reserve: 2 }).nextAvailableAt,
+    now + 1000 + pace,
+  );
+  // Continuation still stops at limit minus reserve (8 usable here; 2 used).
+  for (let i = 0; i < 6; i++)
+    reserveMaintenanceCall(f.store, 10, 'consolidator', now + 2000 + i, pace, {
+      reserve: 2,
+      continuation: true,
+    });
+  assert.throws(
+    () =>
+      reserveMaintenanceCall(f.store, 10, 'consolidator', now + 3000, pace, {
+        reserve: 2,
+        continuation: true,
+      }),
+    MaintenanceDeferred,
+  );
+  // A requested pass may still use the reserved calls.
+  reserveMaintenanceCall(f.store, 10, 'consolidator', now + 3000, pace, {
+    priority: true,
+    continuation: true,
+  });
 });

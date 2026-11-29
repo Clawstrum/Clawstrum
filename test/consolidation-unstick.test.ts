@@ -389,3 +389,60 @@ test('the engine sends one notice per stuck pass, then at most one per 24 hours'
   check(t0 + 3 * ALERT_INTERVAL_MS);
   assert.equal(notices().length, 2);
 });
+
+test('a change of offset or processed count inside one long record is progress for the alert', async (t) => {
+  const f = setup(t);
+  const save = (patch: Record<string, unknown>) =>
+    f.store.exec(
+      'INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+      f.key,
+      JSON.stringify({
+        id: 's3',
+        phase: 'processing',
+        cursor: 1,
+        offset: 0,
+        processed: 0,
+        ...patch,
+      }),
+    );
+  save({});
+  const t0 = Date.now();
+  trackMaintenance(f.store, t0);
+  assert.equal(stuckMaintenance(f.store, t0 + STUCK_AFTER_MS + 1000).length, 1, 'nothing moved');
+  // Same cursor, offset moved: progress, and the clock restarts at the next track.
+  save({ offset: 2000, processed: 1 });
+  assert.deepEqual(stuckMaintenance(f.store, t0 + STUCK_AFTER_MS + 2000), []);
+  trackMaintenance(f.store, t0 + STUCK_AFTER_MS + 2000);
+  assert.deepEqual(stuckMaintenance(f.store, t0 + 2 * STUCK_AFTER_MS), []);
+  assert.equal(stuckMaintenance(f.store, t0 + 2 * STUCK_AFTER_MS + 5000).length, 1);
+  // Same cursor and offset, only the processed count moved: also progress.
+  save({ offset: 2000, processed: 2 });
+  trackMaintenance(f.store, t0 + 2 * STUCK_AFTER_MS + 6000);
+  assert.deepEqual(stuckMaintenance(f.store, t0 + 2 * STUCK_AFTER_MS + 7000), []);
+});
+
+test('only the first model call of a run is a pass start; later calls are marked continuation', async (t) => {
+  const f = setup(t);
+  const flags: boolean[] = [];
+  await consolidateMemory({
+    ...f.input,
+    config: { ...f.input.config, maxChunksPerPass: 3 },
+    call: async (request) => {
+      flags.push(request.continuation);
+      return dropping(request);
+    },
+  });
+  assert.ok(flags.length >= 2, `long record gives several chunks (got ${flags.length})`);
+  assert.equal(flags[0], false);
+  assert.ok(flags.slice(1).every(Boolean));
+  // A new run (a later scheduler start) begins with a paced call again.
+  const again: boolean[] = [];
+  await consolidateMemory({
+    ...f.input,
+    call: async (request) => {
+      again.push(request.continuation);
+      return dropping(request);
+    },
+  });
+  assert.equal(again[0], false);
+});

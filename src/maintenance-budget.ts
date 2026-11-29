@@ -53,6 +53,9 @@ export interface BudgetOptions {
   /** Count only the daily consolidation bucket (the default counts every other role). The daily
    * bucket has no pacing interval and no requested-pass reserve. */
   daily?: boolean;
+  /** The call is the 2nd..Nth of a pass already running. It skips the pacing interval (pacing only
+   * spaces out the START of a pass) but still counts against the limit and still respects `reserve`. */
+  continuation?: boolean;
 }
 function bucket(rows: Reservation[], options: BudgetOptions): Reservation[] {
   return rows.filter((r) => (r.role === DAILY_ROLE) === !!options.daily);
@@ -73,7 +76,12 @@ function report(
   const usable = limit - reserve;
   const budgetAt =
     rows.length < usable ? now : usable > 0 ? times[rows.length - usable]! + DAY : null;
-  const pacingAt = options.priority ? now : times.length ? times.at(-1)! + minIntervalMs : now;
+  const pacingAt =
+    options.priority || options.continuation
+      ? now
+      : times.length
+        ? times.at(-1)! + minIntervalMs
+        : now;
   const nextAvailableAt = budgetAt === null ? null : Math.max(budgetAt, pacingAt);
   return {
     windowHours: 24,

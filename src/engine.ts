@@ -157,11 +157,16 @@ export class Engine {
   private maintenanceBudgetArgs(
     priority: boolean,
     daily: boolean,
+    continuation = false,
   ): [limit: number, minIntervalMs: number, options: BudgetOptions] {
     const m = this.config.runtime.maintenance;
     return daily
       ? [this.config.runtime.consolidation.daily.maxCallsPerDay, m.minIntervalMs, { daily: true }]
-      : [m.maxCallsPerDay, m.minIntervalMs, { priority, reserve: m.requestedReserve }];
+      : [
+          m.maxCallsPerDay,
+          m.minIntervalMs,
+          { priority, reserve: m.requestedReserve, ...(continuation ? { continuation } : {}) },
+        ];
   }
   /** Maintenance shares credential slots with leads and research subagents. */
   private runMaintenance(
@@ -169,6 +174,7 @@ export class Engine {
     role = 'group_reviewer',
     priority = false,
     daily = false,
+    continuation = false,
   ): Promise<string> {
     if (request.controller.signal.aborted) return Promise.reject(request.controller.signal.reason);
     const used =
@@ -193,7 +199,11 @@ export class Engine {
     let id: string;
     try {
       // The daily consolidation pass counts against its own cap, never the shared one.
-      const [limit, minIntervalMs, options] = this.maintenanceBudgetArgs(priority, daily);
+      const [limit, minIntervalMs, options] = this.maintenanceBudgetArgs(
+        priority,
+        daily,
+        continuation,
+      );
       id = reserveMaintenanceCall(this.store, limit, role, Date.now(), minIntervalMs, options).id;
     } catch (error) {
       return Promise.reject(error);
@@ -983,7 +993,7 @@ export class Engine {
         rotate: !dailyRun,
         signal: controller.signal,
         canCommit: idle,
-        call: async ({ prompt, instructions, signal }) => {
+        call: async ({ prompt, instructions, signal, continuation }) => {
           const invocation = new AbortController();
           const abort = () => invocation.abort(signal.reason);
           signal.addEventListener('abort', abort, { once: true });
@@ -1013,6 +1023,7 @@ export class Engine {
               review ? 'memory-reviewer' : 'consolidator',
               requested && !review,
               dailyRun,
+              continuation,
             );
           } finally {
             signal.removeEventListener('abort', abort);

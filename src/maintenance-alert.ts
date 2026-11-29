@@ -34,6 +34,7 @@ interface SavedPass {
   phase?: string;
   cursor?: number;
   offset?: number;
+  processed?: number;
   rejections?: number;
   blockedUntil?: number;
   lastError?: string;
@@ -43,6 +44,7 @@ interface Watch {
   stateId: string;
   cursor: number;
   offset: number;
+  processed: number;
   changedAt: number;
 }
 const PASS_KEY = /^(consolidation|memory-review):([^:]+)$/;
@@ -88,13 +90,15 @@ export function trackMaintenance(
       previous &&
       previous.stateId === pass.id &&
       previous.cursor === pass.cursor &&
-      previous.offset === (pass.offset ?? 0)
+      previous.offset === (pass.offset ?? 0) &&
+      previous.processed === (pass.processed ?? 0)
     )
       continue;
     const next: Watch = {
       stateId: pass.id ?? '',
       cursor: pass.cursor!,
       offset: pass.offset ?? 0,
+      processed: pass.processed ?? 0,
       changedAt: now,
     };
     store.exec(
@@ -112,7 +116,8 @@ export function trackMaintenance(
  * - blocked: three rejections at one position (a backoff is set), whatever the error. A pass
  *   blocked by a dropped work reference is cleared at engine startup and when the pass next
  *   starts; if it still shows the rejections here, it has not advanced and a person should know;
- * - no_progress: the pass has not moved its cursor for more than STUCK_AFTER_MS while history
+ * - no_progress: the pass has not moved its cursor, offset (inside one long record) or processed
+ *   count for more than STUCK_AFTER_MS while history
  *   after the cursor exists.
  * Pure read: it never writes.
  */
@@ -151,7 +156,14 @@ export function stuckMaintenance(reader: MaintenanceReader, now: number): StuckM
     const watch = parse<Watch>(
       reader.get<{ value: string }>('SELECT value FROM metadata WHERE key=?', watchKey(key))?.value,
     );
-    if (!watch || watch.stateId !== (pass.id ?? '') || watch.cursor !== pass.cursor) continue;
+    if (
+      !watch ||
+      watch.stateId !== (pass.id ?? '') ||
+      watch.cursor !== pass.cursor ||
+      watch.offset !== (pass.offset ?? 0) ||
+      watch.processed !== (pass.processed ?? 0)
+    )
+      continue;
     if (now - watch.changedAt <= STUCK_AFTER_MS) continue;
     const more = reader.get(
       'SELECT 1 FROM history_records WHERE session_id IS ? AND group_id IS NULL AND seq>=? LIMIT 1',
