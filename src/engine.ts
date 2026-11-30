@@ -1052,6 +1052,7 @@ export class Engine {
         review: !!review,
         force: !!review || dailyRun || (requested && !review),
         requested: requested && !review,
+        resumed: resumed && !review,
         daily: dailyRun,
         tailChunks: dailyRun
           ? dailyConfig.tailChunks

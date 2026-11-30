@@ -443,6 +443,11 @@ export async function consolidateMemory(input: {
    * skips an older backlog (with a coverage record), so it finishes in a bounded number of calls. */
   requested?: boolean;
   tailChunks?: number;
+  /** A saved rotating pass resumed after an earlier run left it unfinished. Like a requested pass
+   * it reads only the newest `tailChunks` chunks of what is left. Without the bound, a pass with a
+   * large leftover backlog needs hundreds of calls, takes every freed call for days and no routine
+   * daily pass runs. Every call does save a chunk; there are just too many. */
+  resumed?: boolean;
   /** The once-a-day pass: reads user-visible exchanges, notes and claims (not tool transport),
    * checks and shrinks memory, and never rotates (the caller passes rotate:false). */
   daily?: boolean;
@@ -644,16 +649,31 @@ export async function consolidateMemory(input: {
     state.referenceParser = 2;
     save(store, name, state);
   }
-  if ((input.requested || daily) && !review && state.phase === 'processing' && !state.rebase)
-    skipToTail(
-      store,
-      sessionId,
-      name,
-      state,
-      source,
-      config.chunkChars * (input.tailChunks ?? 2),
-      daily && !input.requested ? 'The daily pass' : 'A pass requested by a compaction',
-    );
+  // Bound the backlog before the first chunk, and again right after a rebase chunk: a rebase
+  // reconciles memory first (no skip then), and without the second call the rest of that run
+  // would read the old backlog at full price.
+  const boundBacklog = () => {
+    if (
+      (input.requested || input.resumed || daily) &&
+      !review &&
+      state!.phase === 'processing' &&
+      !state!.rebase
+    )
+      skipToTail(
+        store,
+        sessionId,
+        name,
+        state!,
+        source,
+        config.chunkChars * (input.tailChunks ?? 2),
+        input.requested
+          ? 'A pass requested by a compaction'
+          : daily
+            ? 'The daily pass'
+            : 'A resumed pass',
+      );
+  };
+  boundBacklog();
   const controller = new AbortController();
   const abort = () => controller.abort(input.signal?.reason);
   input.signal?.addEventListener('abort', abort, { once: true });
@@ -1211,6 +1231,7 @@ export async function consolidateMemory(input: {
       state.cursor = next.cursor;
       state.offset = next.offset;
       state.processed++;
+      const wasRebase = state.rebase === true;
       delete state.rebase;
       if (!review)
         for (const reference of workReferences(result.sections['Current work']))
@@ -1236,6 +1257,7 @@ export async function consolidateMemory(input: {
       delete state.blockedDelayMs;
       delete state.blockedRejections;
       save(store, name, state);
+      if (wasRebase) boundBacklog();
     }
     return 'pending';
   } catch (error) {
