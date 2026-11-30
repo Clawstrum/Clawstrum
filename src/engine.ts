@@ -807,6 +807,41 @@ export class Engine {
   private dailyBudgetAvailable(now: number): boolean {
     return this.budgetAvailable(now, false, true);
   }
+  /** Earliest time the saved backoff (in memory or in the database) lets this pass start. */
+  private maintenanceRetryAt(retryKey: string): number {
+    const saved = this.store.get<{ value: string }>(
+      'SELECT value FROM metadata WHERE key=?',
+      `maintenance-retry:${retryKey}`,
+    )?.value;
+    let retryAt = 0;
+    try {
+      retryAt = Number(JSON.parse(saved ?? '{}').retryAt) || 0;
+    } catch {
+      /* an unreadable backoff row means no backoff */
+    }
+    return Math.max(this.consolidationRetry.get(retryKey) ?? 0, retryAt);
+  }
+  /**
+   * The account a memory pass calls. A pass runs only on a provider that has a maintenance model
+   * configured (runtime.consolidation.models / memoryReview.models), as a review already does. A
+   * channel on a provider without one (for example Gemini) would otherwise run the pass on the
+   * channel's own lead model; agy then ran a tool in the text-only call and the pass failed with
+   * "completed-tool budget exhausted (1)" five times. Only when no other account is allowed for
+   * the channel (a provider-only channel) does the pass stay on the channel's own account.
+   */
+  private maintenanceAccount(
+    session: Session | undefined,
+    now: number,
+    pool: AccountPool,
+    config: { models: Partial<Record<string, string>> },
+  ) {
+    const account = this.choose(session, new Set(), now, pool);
+    if (!account || config.models[account.provider]) return account;
+    const unusable = new Set(
+      pool.accounts.filter((a) => !config.models[a.provider]).map((a) => a.id),
+    );
+    return this.choose(session, unusable, now, pool) ?? account;
+  }
   private scheduleConsolidation(now: number): void {
     // A requested pass may use the reserved calls and ignores pacing; everything else may not.
     // The daily pass has its own budget, so it can run when the shared one is used up.
@@ -840,9 +875,31 @@ export class Engine {
     );
     const all = this.store.all<Session>('SELECT * FROM sessions ORDER BY created_at DESC');
     const waiting = (s: Session | null) => attemptedAt.get(s?.id ?? 'shared') ?? 0;
+    // A saved pass that is still in progress (not a daily one) comes right after the requested
+    // ones, ahead of routine reviews and daily passes. Observed in practice: 13 such passes sat behind
+    // about 70 routine daily passes and a review every 10 minutes; they never finished.
+    const savedPasses = new Map(
+      this.store
+        .all<{
+          key: string;
+          value: string;
+        }>("SELECT key,value FROM metadata WHERE key GLOB 'consolidation:*'")
+        .map((row) => [row.key.slice('consolidation:'.length), row.value] as const),
+    );
+    const resumable = (s: Session | null) => {
+      const saved = s ? savedPasses.get(s.id) : undefined;
+      if (saved === undefined) return false;
+      try {
+        return JSON.parse(saved).daily !== true;
+      } catch {
+        return false;
+      }
+    };
+    const rest = [...all.filter((s) => !hasRequest(s.id)), null];
     const sessions: Array<Session | null> = [
       ...all.filter((s) => hasRequest(s.id)),
-      ...[...all.filter((s) => !hasRequest(s.id)), null].sort((a, b) => waiting(a) - waiting(b)),
+      ...rest.filter((s) => resumable(s)).sort((a, b) => waiting(a) - waiting(b)),
+      ...rest.filter((s) => !resumable(s)).sort((a, b) => waiting(a) - waiting(b)),
     ];
     for (const session of sessions) {
       const sessionId = session?.id ?? null;
@@ -890,15 +947,20 @@ export class Engine {
             historyBytes(this.store, sessionId, consolidationCoverage(this.store, sessionId)) >=
               this.config.runtime.consolidation.thresholdBytes) ||
           // A saved pass in progress resumes as a rotating pass, unless it started as a daily pass.
-          (this.store.get('SELECT key FROM metadata WHERE key=?', `consolidation:${sessionId}`) &&
-            !dailyInProgress(this.store, sessionId)));
+          resumable(session));
       // Corrections must not wait behind a permanently due or retrying rotation. Once a review
       // commits its minInterval leaves room for rotation, which retains independent coverage.
-      const review =
+      // But a review that cannot run now (no shared calls, or backing off after failures) must not
+      // hold back a saved pass of the same channel: the pass runs instead.
+      const reviewDue =
         !requested &&
         this.config.runtime.memoryReview.enabled &&
         (this.store.get('SELECT key FROM metadata WHERE key=?', memoryReviewKey(sessionId)) ||
           memoryReviewDue(this.store, sessionId, this.config.runtime.memoryReview, now));
+      const resumed = !requested && !!sessionId && !!rotationDue && resumable(session);
+      const reviewBlocked =
+        !generalAvailable || this.maintenanceRetryAt(`${workerKey}:review`) > now;
+      const review = reviewDue && !(resumed && reviewBlocked);
       // The daily pass (also for the shared scope) comes after a due review or rotation, and
       // reads the same history once a day at most.
       const dailyRun =
@@ -909,8 +971,13 @@ export class Engine {
         (dailyInProgress(this.store, sessionId) ||
           dailyPassDue(this.store, sessionId, dailyConfig, now));
       if (!rotationDue && !review && !dailyRun) continue;
-      if (dailyRun ? !dailySlot : !requested && !generalAvailable) continue;
-      if (dailyRun && !this.dailyBudgetAvailable(now)) {
+      // A saved pass in progress uses the daily call bucket when the shared one is used up or
+      // paced, so it finishes instead of waiting behind reviews that take every shared call. Reviews
+      // keep the shared bucket to themselves; the pass takes only daily calls.
+      const resumedOnDaily = resumed && !review && !requested && !generalAvailable && dailySlot;
+      if (dailyRun ? !dailySlot : !requested && !generalAvailable && !resumedOnDaily) continue;
+      const dailyBucket = dailyRun || resumedOnDaily;
+      if (dailyBucket && !this.dailyBudgetAvailable(now)) {
         // Out of daily calls: this channel waits for the next window. Log it once per local day.
         const capKey = `consolidation-daily:${workerKey}:cap-logged`;
         const day = localDayHour(now, dailyConfig.timezone).day;
@@ -935,7 +1002,7 @@ export class Engine {
         this.store.get<{ value: string }>('SELECT value FROM metadata WHERE key=?', retryStateKey)
           ?.value ?? '{}',
       );
-      if (Math.max(this.consolidationRetry.get(retryKey) ?? 0, retryState.retryAt ?? 0) > now) {
+      if (this.maintenanceRetryAt(retryKey) > now) {
         // A pass saved as blocked only by a dropped work reference no longer fails for it; drop the
         // old backoff so it resumes now instead of after up to 24 hours.
         if (!review && consolidationDroppedReferenceBlock(this.store, sessionId)) {
@@ -954,7 +1021,7 @@ export class Engine {
       if (this.active.size + this.maintenance.size >= this.config.runtime.maxConcurrent) break;
       // Route the economical model before quota selection; its limits differ from the lead's.
       const pool = review ? this.memoryReviewPool : this.pool;
-      const account = this.choose(session ?? undefined, new Set(), now, pool);
+      const account = this.maintenanceAccount(session ?? undefined, now, pool, maintenanceConfig);
       if (!account) continue;
       ensureMemory(this.store, null, DEFAULT_AGENTS);
       if (sessionId) ensureMemory(this.store, sessionId);
@@ -1022,7 +1089,7 @@ export class Engine {
               },
               review ? 'memory-reviewer' : 'consolidator',
               requested && !review,
-              dailyRun,
+              dailyBucket,
               continuation,
             );
           } finally {
