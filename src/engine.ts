@@ -24,6 +24,7 @@ import {
   ALERT_CHECK_INTERVAL_MS,
   alertStateKey,
   alertText,
+  channelAlertKey,
   dueAlerts,
   stuckMaintenance,
   trackMaintenance,
@@ -689,7 +690,8 @@ export class Engine {
   private lastStuckCheck = 0;
   /** Tell the alert channel when a memory pass is blocked or has stopped moving. A pass blocked on
    * a dropped work reference once went unnoticed for two months because the block only wrote a
-   * history record. At most one notice per pass per 24 hours, bundled into one message. */
+   * history record. At most one notice per pass per 24 hours, and at most one notice per alert
+   * channel per 24 hours, bundled into one message. */
   private checkStuckMaintenance(now: number): void {
     if (this.draining || this.stopping || now - this.lastStuckCheck < ALERT_CHECK_INTERVAL_MS)
       return;
@@ -703,7 +705,7 @@ export class Engine {
         channelId,
       );
       if (!target) return;
-      const due = dueAlerts(this.store, stuckMaintenance(this.store, now), now);
+      const due = dueAlerts(this.store, stuckMaintenance(this.store, now), now, channelId);
       if (!due.length) return;
       const names = (id: string) => {
         try {
@@ -720,6 +722,11 @@ export class Engine {
       const text = alertText(due, names);
       this.store.transaction(() => {
         this.store.notice(target.id, text, `maintenance-alert:${now}`);
+        this.store.exec(
+          'INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+          channelAlertKey(channelId),
+          JSON.stringify({ at: now }),
+        );
         for (const item of due)
           this.store.exec(
             'INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
