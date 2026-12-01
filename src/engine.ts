@@ -960,16 +960,21 @@ export class Engine {
       const resumed = !requested && !!sessionId && !!rotationDue && resumable(session);
       const reviewBlocked =
         !generalAvailable || this.maintenanceRetryAt(`${workerKey}:review`) > now;
-      const review = reviewDue && !(resumed && reviewBlocked);
       // The daily pass (also for the shared scope) comes after a due review or rotation, and
-      // reads the same history once a day at most.
-      const dailyRun =
+      // reads the same history once a day at most. A saved daily pass in progress counts too.
+      // Only asked when it can matter: with no review due, or one that cannot run now.
+      const dailyCandidate =
         !requested &&
-        !review &&
         !rotationDue &&
         dailyEnabled &&
+        (!reviewDue || reviewBlocked) &&
         (dailyInProgress(this.store, sessionId) ||
           dailyPassDue(this.store, sessionId, dailyConfig, now));
+      // A review that cannot run now must not hold back a pass of the same scope, saved rotating or
+      // daily. Otherwise a scope whose review is due, with the shared calls it needs used up, never
+      // gets its daily pass attempted.
+      const review = reviewDue && !(reviewBlocked && (resumed || dailyCandidate));
+      const dailyRun = dailyCandidate && !review;
       if (!rotationDue && !review && !dailyRun) continue;
       // A saved pass in progress uses the daily call bucket when the shared one is used up or
       // paced, so it finishes instead of waiting behind reviews that take every shared call. Reviews
