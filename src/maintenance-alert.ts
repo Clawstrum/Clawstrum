@@ -3,7 +3,7 @@ import { MAX_REJECTIONS, isDroppedReferenceBlock } from './consolidation.js';
 
 /** A memory pass that is blocked or has not moved for this long is reported. */
 export const STUCK_AFTER_MS = 24 * 3600000;
-/** One notice per stuck pass per this interval. */
+/** One notice per stuck pass per this interval, and one notice per alert channel per this interval. */
 export const ALERT_INTERVAL_MS = 24 * 3600000;
 /** The engine checks this often; the check reads a few small rows per session. */
 export const ALERT_CHECK_INTERVAL_MS = 10 * 60000;
@@ -48,6 +48,8 @@ interface Watch {
 const PASS_KEY = /^(consolidation|memory-review):([^:]+)$/;
 const watchKey = (key: string) => `maintenance-watch:${key}`;
 export const alertStateKey = (key: string) => `maintenance-alert:${key}`;
+/** When the last notice was posted to an alert channel; read back after a restart. */
+export const channelAlertKey = (channelId: string) => `maintenance-alert:last-post:${channelId}`;
 
 function parse<T>(value: string | undefined): T | undefined {
   if (!value) return undefined;
@@ -198,16 +200,31 @@ export function alertText(
     `Memory passes stuck (${items.length}). A stuck pass means the channel's memory file is not being condensed from new history.`,
     ...shown.map((item) => `• ${describeStuck(item, names)}`),
     ...(items.length > shown.length ? [`• and ${items.length - shown.length} more`] : []),
-    'Each one is repeated at most once per 24 hours while it stays stuck. List: `clawstrum performance`, warning `maintenance_blocked`.',
+    'This channel gets at most one such notice a day, and it lists every pass that is stuck then. List: `clawstrum performance`, warning `maintenance_blocked`.',
   ].join('\n');
 }
 
-/** Items due for a notice now: not announced in the last ALERT_INTERVAL_MS. */
+/**
+ * Items due for a notice now: not announced in the last ALERT_INTERVAL_MS. When `channelId` is
+ * given, nothing is due while that channel got a notice in the last ALERT_INTERVAL_MS (items that
+ * become due in that window wait for the next post). Without this, passes that become due at
+ * different times each produce their own notice and the channel gets many in one day.
+ */
 export function dueAlerts(
   store: MaintenanceReader,
   items: StuckMaintenance[],
   now: number,
+  channelId?: string,
 ): StuckMaintenance[] {
+  if (channelId) {
+    const last = parse<{ at: number }>(
+      store.get<{ value: string }>(
+        'SELECT value FROM metadata WHERE key=?',
+        channelAlertKey(channelId),
+      )?.value,
+    );
+    if (last && typeof last.at === 'number' && now - last.at < ALERT_INTERVAL_MS) return [];
+  }
   return items.filter((item) => {
     const sent = parse<{ at: number }>(
       store.get<{ value: string }>(

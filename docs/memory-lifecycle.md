@@ -73,7 +73,7 @@ To check that the passes run: a finished consolidation logs `consolidation_compl
 
 `clawstrum maintenance status` shows what is used and when the next call can start. To stop all background passes, set `runtime.maintenance.maxCallsPerDay` and `runtime.consolidation.daily.maxCallsPerDay` to 0. History and compaction handling keep working.
 
-A pass that is blocked, or whose position has not moved for 24 hours while newer history exists, is listed as `maintenance_blocked` in `clawstrum performance` health warnings and in the dashboard post "Memory maintenance health". When `runtime.maintenance.alertChannelId` is set, the engine posts one notice there naming the channel, how long it has been stuck and the last error, then at most one per pass per 24 hours.
+A pass that is blocked, or whose position has not moved for 24 hours while newer history exists, is listed as `maintenance_blocked` in `clawstrum performance` health warnings and in the dashboard post "Memory maintenance health". When `runtime.maintenance.alertChannelId` is set, the engine posts one notice there naming the channel, how long it has been stuck and the last error, then at most one notice per channel per 24 hours (stored as `maintenance-alert:last-post:<channelId>`, so it survives a restart). Each notice lists every pass that is due at that moment; a pass that becomes due inside the quiet window waits for the next notice, and each pass is still repeated at most once per 24 hours. The first notice after a restart with no stored time posts at once.
 
 ## Configuration
 
