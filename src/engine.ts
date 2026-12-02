@@ -895,11 +895,33 @@ export class Engine {
         return false;
       }
     };
+    // A saved consistency review (`memory-review:<id>`, no further colon: the `:coverage` and
+    // `:completed-at` rows are not saved passes) is in progress the same way. Measured 2026-12-02:
+    // 8 saved reviews got 1 call in 3 days, because 79 channels each took one small review call
+    // ahead of them and every deferral moved them to the back of the line.
+    const savedReviews = new Set(
+      this.store
+        .all<{
+          key: string;
+          value: string;
+        }>("SELECT key,value FROM metadata WHERE key GLOB 'memory-review:*'")
+        .flatMap((row) => {
+          const scope = row.key.slice('memory-review:'.length);
+          if (!scope || scope.includes(':')) return [];
+          try {
+            return typeof JSON.parse(row.value)?.cursor === 'number' ? [scope] : [];
+          } catch {
+            return [];
+          }
+        }),
+    );
+    const reviewSaved = (s: Session | null) => savedReviews.has(s?.id ?? 'shared');
+    const inProgress = (s: Session | null) => resumable(s) || reviewSaved(s);
     const rest = [...all.filter((s) => !hasRequest(s.id)), null];
     const sessions: Array<Session | null> = [
       ...all.filter((s) => hasRequest(s.id)),
-      ...rest.filter((s) => resumable(s)).sort((a, b) => waiting(a) - waiting(b)),
-      ...rest.filter((s) => !resumable(s)).sort((a, b) => waiting(a) - waiting(b)),
+      ...rest.filter((s) => inProgress(s)).sort((a, b) => waiting(a) - waiting(b)),
+      ...rest.filter((s) => !inProgress(s)).sort((a, b) => waiting(a) - waiting(b)),
     ];
     for (const session of sessions) {
       const sessionId = session?.id ?? null;
@@ -1057,7 +1079,8 @@ export class Engine {
         review: !!review,
         force: !!review || dailyRun || (requested && !review),
         requested: requested && !review,
-        resumed: resumed && !review,
+        // A saved review reads only the newest chunks of its backlog, like a saved rotating pass.
+        resumed: review ? reviewSaved(session) : resumed,
         daily: dailyRun,
         tailChunks: dailyRun
           ? dailyConfig.tailChunks

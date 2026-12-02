@@ -370,6 +370,7 @@ function skipToTail(
   source: string,
   chars: number,
   cause = 'A pass requested by a compaction',
+  review = false,
 ): void {
   let total = 0,
     before = Number.MAX_SAFE_INTEGER;
@@ -394,7 +395,9 @@ function skipToTail(
             id: `consolidation-skip:${state.id}:${state.cursor}:${state.offset}:${row.seq}`,
             sessionId,
             kind: 'coverage',
-            content: `${cause} summarized only the newest ${chars} characters of history. History sequences ${skipped.from}-${skipped.through} were not summarized into memory by this pass; they remain in raw history and are retrievable with history search/read.`,
+            content: review
+              ? `${cause} checked memory against only the newest ${chars} characters of history. History sequences ${skipped.from}-${skipped.through} were not checked by this review; they remain in raw history and are retrievable with history search/read.`
+              : `${cause} summarized only the newest ${chars} characters of history. History sequences ${skipped.from}-${skipped.through} were not summarized into memory by this pass; they remain in raw history and are retrievable with history search/read.`,
           });
           state.cursor = row.seq;
           state.offset = 0;
@@ -443,10 +446,11 @@ export async function consolidateMemory(input: {
    * skips an older backlog (with a coverage record), so it finishes in a bounded number of calls. */
   requested?: boolean;
   tailChunks?: number;
-  /** A saved rotating pass resumed after an earlier run left it unfinished. Like a requested pass
-   * it reads only the newest `tailChunks` chunks of what is left. Without the bound, a pass with a
-   * large leftover backlog needs hundreds of calls, takes every freed call for days and no routine
-   * daily pass runs. Every call does save a chunk; there are just too many. */
+  /** A saved rotating pass or saved consistency review resumed after an earlier run left it
+   * unfinished. Like a requested pass it reads only the newest `tailChunks` chunks of what is left.
+   * Measured 2026-11-30: 13 such passes had 15 to 390 calls of backlog each (about 1,500 in
+   * total); they took every freed call for days and no routine daily pass ran. Every call did save
+   * a chunk; there were just too many. Measured 2026-12-02: 8 saved reviews had 1 to 13 calls each. */
   resumed?: boolean;
   /** The once-a-day pass: reads user-visible exchanges, notes and claims (not tool transport),
    * checks and shrinks memory, and never rotates (the caller passes rotate:false). */
@@ -653,12 +657,11 @@ export async function consolidateMemory(input: {
   // reconciles memory first (no skip then), and without the second call the rest of that run
   // would read the old backlog at full price.
   const boundBacklog = () => {
-    if (
-      (input.requested || input.resumed || daily) &&
-      !review &&
-      state!.phase === 'processing' &&
-      !state!.rebase
-    )
+    // A review is bounded only when it resumes a saved state. A fresh review starts at the last
+    // coverage and is normally small; a resumed one with a big backlog is the stuck case
+    // (measured 2026-12-02: 8 saved reviews, 1 to 13 calls each, got 1 call in 3 days).
+    const bounded = review ? input.resumed === true : input.requested || input.resumed || daily;
+    if (bounded && state!.phase === 'processing' && !state!.rebase)
       skipToTail(
         store,
         sessionId,
@@ -666,11 +669,14 @@ export async function consolidateMemory(input: {
         state!,
         source,
         config.chunkChars * (input.tailChunks ?? 2),
-        input.requested
-          ? 'A pass requested by a compaction'
-          : daily
-            ? 'The daily pass'
-            : 'A resumed pass',
+        review
+          ? 'A resumed consistency review'
+          : input.requested
+            ? 'A pass requested by a compaction'
+            : daily
+              ? 'The daily pass'
+              : 'A resumed pass',
+        review,
       );
   };
   boundBacklog();
