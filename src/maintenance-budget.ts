@@ -50,6 +50,9 @@ function save(store: Store, rows: Reservation[]) {
 export interface BudgetOptions {
   priority?: boolean;
   reserve?: number;
+  /** The call may use the requested-pass reserve but keeps the pacing interval. For a saved memory
+   * review while no requested pass is waiting, so the reserve cannot sit unused (2026-12-03). */
+  useReserve?: boolean;
   /** Count only the daily consolidation bucket (the default counts every other role). The daily
    * bucket has no pacing interval and no requested-pass reserve. */
   daily?: boolean;
@@ -72,7 +75,10 @@ function report(
   options: BudgetOptions = {},
 ) {
   const times = rows.map((r) => r.at).sort((a, b) => a - b);
-  const reserve = options.priority ? 0 : Math.min(options.reserve ?? 0, Math.floor(limit / 4));
+  const reserve =
+    options.priority || options.useReserve
+      ? 0
+      : Math.min(options.reserve ?? 0, Math.floor(limit / 4));
   const usable = limit - reserve;
   const budgetAt =
     rows.length < usable ? now : usable > 0 ? times[rows.length - usable]! + DAY : null;
@@ -133,7 +139,7 @@ export function reserveMaintenanceCall(
           : options.daily
             ? 'Daily consolidation call cap reached; history and unfinished progress retained until the next window'
             : status.reservedForRequested && status.used < limit
-              ? 'Maintenance calls left today are reserved for requested passes; history and unfinished progress retained'
+              ? 'Maintenance calls left today are reserved for requested passes and saved reviews; a saved review may use them only while no requested pass is waiting; history and unfinished progress retained'
               : 'Maintenance call budget exhausted; history and unfinished progress retained',
         status.nextAvailableAt ?? now + DAY,
       );

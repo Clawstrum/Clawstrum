@@ -158,6 +158,7 @@ export class Engine {
     priority: boolean,
     daily: boolean,
     continuation = false,
+    useReserve = false,
   ): [limit: number, minIntervalMs: number, options: BudgetOptions] {
     const m = this.config.runtime.maintenance;
     return daily
@@ -165,7 +166,12 @@ export class Engine {
       : [
           m.maxCallsPerDay,
           m.minIntervalMs,
-          { priority, reserve: m.requestedReserve, ...(continuation ? { continuation } : {}) },
+          {
+            priority,
+            reserve: m.requestedReserve,
+            ...(continuation ? { continuation } : {}),
+            ...(useReserve ? { useReserve } : {}),
+          },
         ];
   }
   /** Maintenance shares credential slots with leads and research subagents. */
@@ -175,6 +181,7 @@ export class Engine {
     priority = false,
     daily = false,
     continuation = false,
+    useReserve: () => boolean = () => false,
   ): Promise<string> {
     if (request.controller.signal.aborted) return Promise.reject(request.controller.signal.reason);
     const used =
@@ -203,6 +210,7 @@ export class Engine {
         priority,
         daily,
         continuation,
+        useReserve(),
       );
       id = reserveMaintenanceCall(this.store, limit, role, Date.now(), minIntervalMs, options).id;
     } catch (error) {
@@ -796,11 +804,28 @@ export class Engine {
       )
     );
   }
-  private maintenanceAvailable(now: number, priority = false): boolean {
-    return this.maintenanceSlotFree(now) && this.budgetAvailable(now, priority, false);
+  private maintenanceAvailable(now: number, priority = false, useReserve = false): boolean {
+    return this.maintenanceSlotFree(now) && this.budgetAvailable(now, priority, false, useReserve);
   }
-  private budgetAvailable(now: number, priority: boolean, daily: boolean): boolean {
-    const [limit, minIntervalMs, options] = this.maintenanceBudgetArgs(priority, daily);
+  /** True while any channel has a requested pass waiting; the reserve belongs to those passes. */
+  private requestedPassPending(): boolean {
+    return (
+      !!this.config.runtime.consolidation.enabled &&
+      !!this.store.get("SELECT key FROM metadata WHERE key GLOB 'consolidation-request:*' LIMIT 1")
+    );
+  }
+  private budgetAvailable(
+    now: number,
+    priority: boolean,
+    daily: boolean,
+    useReserve = false,
+  ): boolean {
+    const [limit, minIntervalMs, options] = this.maintenanceBudgetArgs(
+      priority,
+      daily,
+      false,
+      useReserve,
+    );
     return maintenanceBudget(this.store, limit, now, minIntervalMs, options).available;
   }
   /** Room under the daily consolidation pass's own call cap (separate from the shared one). */
@@ -852,6 +877,14 @@ export class Engine {
     const dailySlot = dailyEnabled && this.maintenanceSlotFree(now);
     if (!sharedOpen && !dailySlot) return;
     const generalAvailable = this.maintenanceAvailable(now);
+    // The requested-pass reserve is for requested passes. While none is waiting, a saved memory
+    // review may use it too; otherwise those calls sit unused while saved reviews wait (measured
+    // 2026-12-03: 4 saved reviews deferred with "reserved for requested passes" and no request
+    // pending). Routine reviews and passes still get only limit minus reserve.
+    const reserveAvailable =
+      !generalAvailable &&
+      !this.requestedPassPending() &&
+      this.maintenanceAvailable(now, false, true);
     // The scan below reads every session on every call; with many sessions that is hundreds
     // of point-queries per engine tick and stalls the event loop for seconds. Run the scan
     // itself at most once per scanIntervalMs; everything after this check is unchanged.
@@ -959,7 +992,8 @@ export class Engine {
         );
       // Requested passes outrank a due review and backlog catch-up: the lead's own summary is the
       // newest and most perishable memory input.
-      if (!requested && !generalAvailable && !dailySlot) continue;
+      const reviewAvailable = generalAvailable || (reserveAvailable && reviewSaved(session));
+      if (!requested && !reviewAvailable && !dailySlot) continue;
       const rotationDue =
         sessionId &&
         this.config.runtime.consolidation.enabled &&
@@ -981,7 +1015,7 @@ export class Engine {
           memoryReviewDue(this.store, sessionId, this.config.runtime.memoryReview, now));
       const resumed = !requested && !!sessionId && !!rotationDue && resumable(session);
       const reviewBlocked =
-        !generalAvailable || this.maintenanceRetryAt(`${workerKey}:review`) > now;
+        !reviewAvailable || this.maintenanceRetryAt(`${workerKey}:review`) > now;
       // The daily pass (also for the shared scope) comes after a due review or rotation, and
       // reads the same history once a day at most. A saved daily pass in progress counts too.
       // Only asked when it can matter: with no review due, or one that cannot run now.
@@ -1002,7 +1036,12 @@ export class Engine {
       // paced, so it finishes instead of waiting behind reviews that take every shared call. Reviews
       // keep the shared bucket to themselves; the pass takes only daily calls.
       const resumedOnDaily = resumed && !review && !requested && !generalAvailable && dailySlot;
-      if (dailyRun ? !dailySlot : !requested && !generalAvailable && !resumedOnDaily) continue;
+      if (
+        dailyRun
+          ? !dailySlot
+          : !requested && !(review ? reviewAvailable : generalAvailable) && !resumedOnDaily
+      )
+        continue;
       const dailyBucket = dailyRun || resumedOnDaily;
       if (dailyBucket && !this.dailyBudgetAvailable(now)) {
         // Out of daily calls: this channel waits for the next window. Log it once per local day.
@@ -1120,6 +1159,8 @@ export class Engine {
               requested && !review,
               dailyBucket,
               continuation,
+              // Evaluated at each call: a request that arrives mid-review takes the reserve back.
+              () => !!review && reviewSaved(session) && !this.requestedPassPending(),
             );
           } finally {
             signal.removeEventListener('abort', abort);
