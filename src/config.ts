@@ -112,8 +112,8 @@ const schema = z
         nativeSessionMaxAgeMs: z.number().int().min(0).default(0),
         maintenance: z
           .object({
-            maxCallsPerDay: z.number().int().min(0).max(10000).default(24),
-            minIntervalMs: z.number().int().min(0).max(86400000).default(1800000),
+            maxCallsPerDay: z.number().int().min(0).max(10000).default(96),
+            minIntervalMs: z.number().int().min(0).max(86400000).default(600000),
             maxConcurrent: z.number().int().min(1).max(16).default(1),
             // Calls per 24h window that only a requested pass (a channel's compaction summary
             // waiting to be merged into MEMORY) may use. Backlog catch-up and periodic review

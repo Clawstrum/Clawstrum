@@ -38,7 +38,7 @@ test('schema walk renders current value, default and type for a config section',
   const runtimePost = posts.find((p) => p.key === 'config:runtime')!;
   assert.match(
     runtimePost.body,
-    /runtime\.maintenance\.maxCallsPerDay: current=24, default=24, type=integer/,
+    /runtime\.maintenance\.maxCallsPerDay: current=96, default=96, type=integer/,
   );
   // Overview, every config section, two tool posts, skills, roles, channels and the built-in
   // system prompt post are always present, even with nothing synced yet.
@@ -393,7 +393,7 @@ test('a config.json value that differs from the running config is marked as appl
   const runtimePost = posts.find((p) => p.key === 'config:runtime')!;
   assert.match(
     runtimePost.body,
-    /runtime\.maintenance\.maxCallsPerDay: current=24, default=24, type=integer \(min 0, max 10000\), in file=99 \(applies after restart\)/,
+    /runtime\.maintenance\.maxCallsPerDay: current=96, default=96, type=integer \(min 0, max 10000\), in file=99 \(applies after restart\)/,
   );
   const discordPost = posts.find((p) => p.key === 'config:discord')!;
   assert.doesNotMatch(
