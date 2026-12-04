@@ -406,6 +406,10 @@ test('a conversation waiting on watches gets one status wake per quiet hour', (t
   monitor.statusWakes(now + hour);
   assert.equal(wakes().length, 1, 'one wake for two watches');
   assert.match(wakes()[0]!.content, /copy, guard/);
+  assert.match(
+    wakes()[0]!.content,
+    /Do not repeat a question you already asked that is still unanswered: if it is about work they already asked for and is cheap to undo \(for example moving waiting work onto an idle server we hold\), do it now and report it; otherwise leave it out\./,
+  );
   monitor.statusWakes(now + hour + 120000);
   assert.equal(wakes().length, 1, 'not again within the hour');
   f.store.exec(
