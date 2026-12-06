@@ -421,6 +421,66 @@ function skipToTail(
     before = rows.at(-1)!.seq;
   }
 }
+/**
+ * Cut the read-only context of a maintenance prompt until `JSON.stringify` of it is at most `limit`
+ * bytes. Order, least needed first: the group instructions (the same text is in
+ * applicableInstructions), group memory, applicableInstructions, the shared memory, claim
+ * evidence, retrieved evidence, and, in a rebase, the memory documents that are the source. The
+ * existing memory and a history chunk are never cut, so coverage stays exact; if they alone are over
+ * the limit the prompt is returned over it and the provider call fails with a clear error.
+ * Measured 2026-12-05: a 628 KB prompt on agy was cut in the middle, and agy read the spill file in
+ * 46,000-byte pieces until the tool budget ended (freeagents_sophia, 12 failed hourly passes).
+ */
+export function fitPrompt<T extends Record<string, any>>(payload: T, limit?: number): T {
+  if (!limit) return payload;
+  const out: Record<string, any> = { ...payload };
+  const size = () => Buffer.byteLength(JSON.stringify(out));
+  const cut: string[] = [];
+  const marker = '\n[cut to fit the provider message limit]';
+  // Removing n raw bytes of a string removes at least n bytes of its JSON, so one pass is enough.
+  const shrink = (text: string, name: string): string => {
+    const excess = size() - limit;
+    if (excess <= 0) return text;
+    const bytes = Buffer.from(text, 'utf8');
+    cut.push(name);
+    const keep = Math.max(0, bytes.length - excess - Buffer.byteLength(marker) - 300);
+    return (
+      Buffer.from(bytes.subarray(0, keep))
+        .toString('utf8')
+        .replace(/\uFFFD+$/, '') + marker
+    );
+  };
+  const each = (key: string, field: string, lastFirst = false) => {
+    if (!Array.isArray(out[key])) return;
+    // Replace one item at a time, so the next one is cut only by what is still over.
+    out[key] = [...out[key]];
+    const order = out[key].map((_: unknown, index: number) => index);
+    for (const index of lastFirst ? order.reverse() : order) {
+      const item = out[key][index];
+      if (size() <= limit || typeof item?.[field] !== 'string') continue;
+      out[key][index] = { ...item, [field]: shrink(item[field], `${key}.${field}`) };
+    }
+  };
+  if (size() > limit && Array.isArray(out.groupContext))
+    out.groupContext = out.groupContext.map((group: any) =>
+      group?.instructions ? { ...group, instructions: '' } : group,
+    );
+  each('groupContext', 'memory');
+  if (typeof out.applicableInstructions === 'string')
+    out.applicableInstructions = shrink(out.applicableInstructions, 'applicableInstructions');
+  if (typeof out.sharedContext === 'string')
+    out.sharedContext = shrink(out.sharedContext, 'sharedContext');
+  if (size() > limit && Array.isArray(out.claimEvidence) && out.claimEvidence.length) {
+    out.claimEvidence = [];
+    cut.push('claimEvidence');
+  }
+  each('retrievedEvidence', 'content');
+  // The last part is the shared memory, which this pass does not edit; the channel's own comes first.
+  if (out.rebasing) each('sourceParts', 'text', true);
+  if (cut.length) out.contextCut = cut;
+  return out as T;
+}
+
 export interface ConsolidationCall {
   prompt: string;
   instructions: string;
@@ -455,8 +515,16 @@ export async function consolidateMemory(input: {
   /** The once-a-day pass: reads user-visible exchanges, notes and claims (not tool transport),
    * checks and shrinks memory, and never rotates (the caller passes rotate:false). */
   daily?: boolean;
+  /** The provider takes no longer message (agy: GEMINI_MAINTENANCE_PROMPT_BYTES). A text-only call
+   * cannot read a longer one from a file, so the chunk is made smaller and the read-only context
+   * is cut until the whole prompt fits (see fitPrompt). Unset: no limit. */
+  maxPromptBytes?: number;
 }): Promise<'committed' | 'pending' | 'not_due'> {
   const { store, sessionId, config } = input;
+  // A limited provider gets a smaller chunk, so the existing memory and the chunk fit together.
+  const chunkChars = input.maxPromptBytes
+    ? Math.max(2000, Math.min(config.chunkChars, Math.floor(input.maxPromptBytes * 0.2)))
+    : config.chunkChars;
   const review = input.review === true;
   const daily = input.daily === true && !review;
   const source = review || daily ? MEMORY_REVIEW_SOURCE : CONSOLIDATION_SOURCE;
@@ -668,7 +736,7 @@ export async function consolidateMemory(input: {
         name,
         state!,
         source,
-        config.chunkChars * (input.tailChunks ?? 2),
+        chunkChars * (input.tailChunks ?? 2),
         review
           ? 'A resumed consistency review'
           : input.requested
@@ -715,7 +783,7 @@ export async function consolidateMemory(input: {
             cursor: state.cursor,
             offset: state.offset,
           }
-        : chunk(store, sessionId, state, config.chunkChars, source);
+        : chunk(store, sessionId, state, chunkChars, source);
       if (!next.parts.length) {
         if (input.canCommit && !input.canCommit()) return 'pending';
         // No provider turn ran while preparation was in flight. New inputs and subagent records still
@@ -981,12 +1049,12 @@ export async function consolidateMemory(input: {
         const attempt = `${state.id}:${state.processed}:${lookup}:${randomUUID()}`;
         const raw = await input.call({
           id: attempt,
-          prompt: JSON.stringify({
-            ...payload,
-            retrievedEvidence: evidence,
-            validationError,
-            previousResponse,
-          }),
+          prompt: JSON.stringify(
+            fitPrompt(
+              { ...payload, retrievedEvidence: evidence, validationError, previousResponse },
+              input.maxPromptBytes,
+            ),
+          ),
           instructions:
             CONSOLIDATION_INSTRUCTIONS +
             (review ? MEMORY_REVIEW_INSTRUCTIONS : daily ? DAILY_CONSOLIDATION_INSTRUCTIONS : ''),
@@ -1007,6 +1075,7 @@ export async function consolidateMemory(input: {
           },
         });
         try {
+          if (!raw.trim()) throw new Error('The memory model returned an empty reply');
           decoded = JSON.parse(
             raw
               .trim()
