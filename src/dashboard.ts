@@ -58,6 +58,8 @@ export function listToolDescriptors(config: Config, worker: boolean): ToolDescri
     owner: { id: 'dashboard' },
     worker: worker ? ({ id: 'dashboard' } as any) : undefined,
     deliveryScope: () => 'dashboard',
+    // check_messages exists only for a Gemini lead, but it is one of the tools a lead can have.
+    steering: !worker,
   });
   registerResearchTools(collect, {
     store: undefined as unknown as Store,

@@ -14,6 +14,8 @@ import { runtimeCommand } from './runtime.js';
 import type { Account, Provider, ProviderRequest } from './types.js';
 import { geminiTurnUsage } from './usage.js';
 import { basePrompt, usesBasePrompt } from './base-prompt.js';
+import { Store } from './store.js';
+import { GEMINI_STEERING_INSTRUCTION, postOffer, settleOffer } from './gemini-steer.js';
 
 /**
  * Antigravity CLI (`agy acp`) over the Agent Client Protocol (ACP): JSON-RPC 2.0, one JSON object
@@ -406,6 +408,7 @@ export function acpMcpServers(
   mcp: ProviderRequest['mcp'],
   toolless?: boolean,
   extra: ProviderRequest['extraMcp'] = {},
+  steering?: boolean,
 ) {
   if (toolless) return [];
   const entry = (name: string, server: ProviderRequest['mcp']) => ({
@@ -416,7 +419,8 @@ export function acpMcpServers(
   });
   return [
     ...Object.entries(extra ?? {}).map(([name, server]) => entry(name, server)),
-    entry('clawstrum', mcp),
+    // CLAWSTRUM_STEER makes the MCP server hand waiting user messages to this lead (gemini-steer.ts).
+    entry('clawstrum', steering ? { ...mcp, env: { ...mcp.env, CLAWSTRUM_STEER: '1' } } : mcp),
   ];
 }
 
@@ -446,6 +450,9 @@ export function pickThoughtLevel(
   if (!value || value === option.currentValue) return undefined;
   return { configId: String(option.id), value };
 }
+
+/** How often an offered message is checked for a claim by the MCP server. */
+export const STEER_POLL_MS = 150;
 
 /** Pick the permission option to answer with. Never throws: an unusable list cancels. */
 export function permissionOutcome(options: any[] | undefined, allow: boolean) {
@@ -607,6 +614,34 @@ export const geminiAcpProvider = {
     const prompts: Promise<any>[] = [];
     // The last live input until agy echoes it.
     let steered = '';
+    // Mid-turn input: the ids of the one offer that is waiting for the MCP server to claim it.
+    let steerStore: Store | undefined;
+    let steerIds: string[] | undefined;
+    let steerTimer: NodeJS.Timeout | undefined;
+    /** Report a claimed offer as injected. At the end of the turn an unclaimed one is withdrawn and
+     * reported as not injected, so the queue keeps it. */
+    const settleSteer = (final: boolean) => {
+      if (!steerStore || !steerIds) return;
+      let settled: ReturnType<typeof settleOffer>;
+      try {
+        settled = settleOffer(steerStore, r.mcp.env.CLAWSTRUM_RUN!, final);
+      } catch (error) {
+        r.onEvent({
+          type: 'diagnostic',
+          detail: { event: 'gemini_steer_settle_failed', error: String(error) },
+        });
+        if (!final) return;
+        settled = { result: 'withdrawn', ids: steerIds };
+      }
+      if (settled?.result === 'pending') return;
+      const ids = steerIds;
+      steerIds = undefined;
+      clearInterval(steerTimer);
+      const ok = settled?.result === 'claimed';
+      r.onEvent({ type: 'injected', detail: { ids, ok } });
+      // The model saw the text in a tool result, so the input has started.
+      if (ok) r.onEvent({ type: 'input_started', detail: { ids } });
+    };
     const endSegment = () => {
       if (segment.trim()) {
         lastSegment = segment;
@@ -805,7 +840,19 @@ export const geminiAcpProvider = {
         if (error instanceof AcpRpcError) throw acpFailure(error);
         throw error;
       }
-      const mcpServers = acpMcpServers(r.mcp, r.toolless, r.extraMcp);
+      // Mid-turn input is for the conversation's lead only: not a subagent, not a text-only call, and
+      // only when the MCP environment names the state directory and the run the claim is keyed by.
+      const steerRun = r.mcp.env.CLAWSTRUM_RUN;
+      const steerHome = r.mcp.env.CLAWSTRUM_HOME;
+      const steering = !!(
+        r.liveInput &&
+        r.attachInjector &&
+        !r.subagent &&
+        !r.toolless &&
+        steerRun &&
+        steerHome
+      );
+      const mcpServers = acpMcpServers(r.mcp, r.toolless, r.extraMcp, steering);
       // session/resume reopens a conversation without replaying it; session/load replays it as updates.
       const canResume = !!init?.agentCapabilities?.sessionCapabilities?.resume;
       const canLoad = !!init?.agentCapabilities?.loadSession;
@@ -815,7 +862,9 @@ export const geminiAcpProvider = {
       const canAppend = init?.agentCapabilities?._meta?.antigravity?.systemPrompt?.append === true;
       const snapshot = refresh.read();
       const initial = r.contextRefresh?.snapshot;
-      const current = snapshot && initial ? refresh.currentInstructions(snapshot) : r.instructions;
+      const instructions =
+        snapshot && initial ? refresh.currentInstructions(snapshot) : r.instructions;
+      const current = steering ? `${instructions}\n\n${GEMINI_STEERING_INSTRUCTION}` : instructions;
       const system = usesBasePrompt(r) ? `${basePrompt(r)}\n\n${current}` : current;
       // A new ACP session has no earlier conversation, even when the engine asked to resume one.
       let resumed = false;
@@ -914,6 +963,9 @@ export const geminiAcpProvider = {
         if (update) text = `${update}\n\n${r.prompt}`;
         refresh.delivered(snapshot, sessionId);
       }
+      // A resumed session keeps the system prompt it was created with, which may predate the
+      // steering instruction, so a steerable run states it again in the message.
+      if (resumed && steering) text = `${GEMINI_STEERING_INSTRUCTION}\n\n${text}`;
       // agy cuts the middle out of a long message; keep the whole thing in a file instead.
       // A text-only call has no tool to read the spilled file with. Measured 2026-12-05: agy ran
       // its read tool on the file anyway, in 46,000-byte pieces, until the tool budget ended or it
@@ -923,6 +975,37 @@ export const geminiAcpProvider = {
           'budget',
           `A text-only Gemini call cannot take a ${Buffer.byteLength(text, 'utf8')}-byte message (agy limit ${GEMINI_MESSAGE_LIMIT_BYTES}); the prompt must be made shorter`,
         );
+      if (steering) {
+        // The engine offers waiting user messages through this function. The text goes into a
+        // metadata row that the MCP server claims with its next tool result; only a claim makes the
+        // messages injected. A turn that ends first withdraws the offer, so the normal queue
+        // answers them in a new turn and nothing is delivered twice.
+        try {
+          steerStore = new Store(steerHome!);
+        } catch (error) {
+          r.onEvent({
+            type: 'diagnostic',
+            detail: { event: 'gemini_steer_unavailable', error: String(error) },
+          });
+        }
+        if (steerStore)
+          r.attachInjector!((ids, text) => {
+            if (ended || r.controller.signal.aborted || !steerStore || steerIds) return false;
+            try {
+              if (!postOffer(steerStore, steerRun!, ids, text)) return false;
+            } catch (error) {
+              r.onEvent({
+                type: 'diagnostic',
+                detail: { event: 'gemini_steer_post_failed', error: String(error) },
+              });
+              return false;
+            }
+            steerIds = ids;
+            steerTimer = setInterval(() => settleSteer(false), STEER_POLL_MS);
+            steerTimer.unref();
+            return true;
+          });
+      }
       r.onEvent({ type: 'ready' });
       const prompt = (body: string) => {
         // agy cuts the middle out of a long message; keep the whole thing in a file instead.
@@ -950,42 +1033,43 @@ export const geminiAcpProvider = {
       const refused = new Set<Promise<any>>();
       // Live input is another session/prompt: agy ends the running turn at once (end_turn, usually
       // no text) and starts a new one on the whole conversation.
-      r.attachInjector?.((ids, input) => {
-        if (!accepting || r.controller.signal.aborted) return false;
-        const latest = refresh.read();
-        const changed = latest && refresh.changed(latest) ? latest : undefined;
-        // What the cut turn wrote stays in history; the answer comes from the new turn.
-        endSegment();
-        lastSegment = '';
-        allText = '';
-        const previous = prompts[prompts.length - 1]!;
-        steered = [changed ? contextUpdate(changed) : '', GEMINI_STEER_NOTE, input]
-          .filter(Boolean)
-          .join('\n\n');
-        const next = prompt(steered);
-        let previousEnded = false;
-        const injection = new Promise<boolean>((resolve) => {
-          const accepted = () => {
-            previousEnded = true;
-            resolve(true);
-          };
-          previous.then(accepted, accepted);
-          // Refused while the running turn goes on: that turn still gives the answer.
-          next.catch(() => {
-            if (previousEnded) return;
-            refused.add(next);
-            resolve(false);
+      if (!steerStore)
+        r.attachInjector?.((ids, input) => {
+          if (!accepting || r.controller.signal.aborted) return false;
+          const latest = refresh.read();
+          const changed = latest && refresh.changed(latest) ? latest : undefined;
+          // What the cut turn wrote stays in history; the answer comes from the new turn.
+          endSegment();
+          lastSegment = '';
+          allText = '';
+          const previous = prompts[prompts.length - 1]!;
+          steered = [changed ? contextUpdate(changed) : '', GEMINI_STEER_NOTE, input]
+            .filter(Boolean)
+            .join('\n\n');
+          const next = prompt(steered);
+          let previousEnded = false;
+          const injection = new Promise<boolean>((resolve) => {
+            const accepted = () => {
+              previousEnded = true;
+              resolve(true);
+            };
+            previous.then(accepted, accepted);
+            // Refused while the running turn goes on: that turn still gives the answer.
+            next.catch(() => {
+              if (previousEnded) return;
+              refused.add(next);
+              resolve(false);
+            });
+          }).then((accepted) => {
+            const ok = accepted && !r.controller.signal.aborted;
+            if (ok && changed) refresh.delivered(changed, sessionId);
+            r.onEvent({ type: 'injected', detail: { ids, ok } });
+            if (ok) r.onEvent({ type: 'input_started', detail: { ids } });
           });
-        }).then((accepted) => {
-          const ok = accepted && !r.controller.signal.aborted;
-          if (ok && changed) refresh.delivered(changed, sessionId);
-          r.onEvent({ type: 'injected', detail: { ids, ok } });
-          if (ok) r.onEvent({ type: 'input_started', detail: { ids } });
+          injections.add(injection);
+          void injection.finally(() => injections.delete(injection));
+          return true;
         });
-        injections.add(injection);
-        void injection.finally(() => injections.delete(injection));
-        return true;
-      });
       let response: any;
       const usages: any[] = [];
       let followedUp = false;
@@ -1026,6 +1110,7 @@ export const geminiAcpProvider = {
       // An acknowledgment must reach the engine before the result does.
       await Promise.all(injections);
       ended = true;
+      settleSteer(true);
       endSegment();
       const usage = usages.length > 1 ? sumUsage(usages) : usages[0];
       if (usage) r.onEvent({ type: 'usage', detail: usage, usage: geminiTurnUsage({ usage }) });
@@ -1065,6 +1150,8 @@ export const geminiAcpProvider = {
     } finally {
       accepting = false;
       ended = true;
+      settleSteer(true);
+      steerStore?.close();
       r.controller.signal.removeEventListener('abort', abort);
       await cancelled;
       await connection.close();
