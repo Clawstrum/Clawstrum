@@ -102,7 +102,10 @@ test('lead instructions describe the actual subscription route and enabled worke
     const context = buildContext(f.store, f.session, account, [], 4000, 100000, f.config.research);
     assert.ok(context.instructions.includes(`Configured subscription account: ${account.id}`));
     assert.ok(context.instructions.includes(`Provider: ${account.provider}`));
-    assert.match(context.instructions, /Role models are defaults, not an allowed-model list/);
+    assert.match(
+      context.instructions,
+      /runs on the account and model of the conversation that delegates it/,
+    );
     assert.match(context.instructions, /Native provider delegation: disabled/);
     const disabled = buildContext(f.store, f.session, account, [], 4000, 100000, {
       ...f.config.research,

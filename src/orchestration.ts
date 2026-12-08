@@ -12,7 +12,7 @@ export function harnessSetup(account: Account, research?: ResearchConfig, worker
     worker
       ? 'Subagent interface: report progress/results with research_subagent_update; further delegation goes back to the lead.'
       : managed
-        ? 'Subagent interface: research_delegate(key, role, brief, provider?, model?, effort?, ...). Role models are defaults, not an allowed-model list. An explicit model needs its provider and is applied before subscription account/quota selection. Unavailable capacity leaves that route queued; provider authentication/model errors are reported by that route. Model support is established by the provider response.'
+        ? 'Subagent interface: research_delegate(key, role, brief, account?, provider?, model?, effort?, ...). With no account, provider or model, a subagent runs on the account and model of the conversation that delegates it, and moves to another account only when that one is out of quota. account=<id> holds it to that account only. Role models apply only when the caller model is unknown or the caller account is out of quota. An explicit model needs its provider and is applied before subscription account/quota selection. Unavailable capacity leaves that route queued; provider authentication/model errors are reported by that route. Model support is established by the provider response.'
         : 'Managed subagent tools are unavailable in this request’s research configuration.',
     `Native provider delegation: ${nativeDisabled ? 'disabled by Clawstrum orchestration' : 'not disabled by Clawstrum orchestration'}. The managed subagent scheduler has only Claude/Codex/Gemini subscription adapters; it has no Bedrock or standalone shell-login fallback.`,
   ].join('\n');

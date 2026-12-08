@@ -59,7 +59,7 @@ test('priority preserves model-bucket fallback while respecting auth, attempts, 
   assert.equal(pool.choose(null, first!.id, new Set(), now + 60001)!.id, backup!.id);
 });
 
-test('priority works for new conversations and workers without changing their role model', async (t) => {
+test('priority works for new conversations; a worker runs on its caller account, not the priority account', async (t) => {
   const f = fixture(t);
   f.config.accounts[0]!.priority = 100;
   f.config.accounts[0]!.model = 'lead-model';
@@ -90,7 +90,10 @@ test('priority works for new conversations and workers without changing their ro
   await Promise.all([...engine.researchWorkers.active.values()].map((s) => s.promise));
   assert.equal(seen.filter((r) => !r.worker).length, 2);
   assert.equal(seen.filter((r) => r.worker).length, 1);
-  assert.ok(seen.every((r) => r.id === 'a'));
+  // Conversations follow the priority order; the worker follows the account of the conversation that
+  // delegated it (active account b), and does not take the priority account's model.
+  assert.ok(seen.filter((r) => !r.worker).every((r) => r.id === 'a'));
+  assert.equal(seen.find((r) => r.worker)!.id, 'b');
   assert.notEqual(seen.find((r) => r.worker)!.model, 'lead-model');
 });
 
