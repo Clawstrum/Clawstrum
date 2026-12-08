@@ -182,6 +182,8 @@ export function geminiLaunchEnv(
  * same way). We stay well under it.
  */
 export const GEMINI_MESSAGE_LIMIT_BYTES = 150_000;
+/** The longest maintenance prompt that leaves room for its instructions under the limit above. */
+export const GEMINI_MAINTENANCE_PROMPT_BYTES = GEMINI_MESSAGE_LIMIT_BYTES - 25_000;
 
 function cutBytes(text: string, from: number, to: number): string {
   const bytes = Buffer.from(text, 'utf8');
@@ -912,6 +914,15 @@ export const geminiAcpProvider = {
         if (update) text = `${update}\n\n${r.prompt}`;
         refresh.delivered(snapshot, sessionId);
       }
+      // agy cuts the middle out of a long message; keep the whole thing in a file instead.
+      // A text-only call has no tool to read the spilled file with. Measured 2026-12-05: agy ran
+      // its read tool on the file anyway, in 46,000-byte pieces, until the tool budget ended or it
+      // answered with nothing. Fail at once with the cause instead of spending those calls.
+      if (r.toolless && Buffer.byteLength(text, 'utf8') > GEMINI_MESSAGE_LIMIT_BYTES)
+        throw new ProviderFailure(
+          'budget',
+          `A text-only Gemini call cannot take a ${Buffer.byteLength(text, 'utf8')}-byte message (agy limit ${GEMINI_MESSAGE_LIMIT_BYTES}); the prompt must be made shorter`,
+        );
       r.onEvent({ type: 'ready' });
       const prompt = (body: string) => {
         // agy cuts the middle out of a long message; keep the whole thing in a file instead.

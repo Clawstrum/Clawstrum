@@ -74,6 +74,7 @@ import {
   providerToolRefusal,
   toolResultErrorText,
 } from './providers.js';
+import { GEMINI_MAINTENANCE_PROMPT_BYTES } from './gemini-acp.js';
 import { downloadAttachments } from './attachments.js';
 import { transcribeVoiceNotes } from './voice.js';
 import { tickScheduler } from './scheduler.js';
@@ -862,7 +863,9 @@ export class Engine {
    * channel on a provider without one (for example Gemini) would otherwise run the pass on the
    * channel's own lead model; agy then ran a tool in the text-only call and the pass failed with
    * "completed-tool budget exhausted (1)" five times. Only when no other account is allowed for
-   * the channel (a provider-only channel) does the pass stay on the channel's own account.
+   * the channel (a provider-only channel) does the pass stay on the channel's own account. On
+   * agy that works only while the prompt fits its message limit (maxPromptBytes below): a longer
+   * one sent agy to read a spill file with its read tool (freeagents_sophia, 2026-12-05).
    */
   private maintenanceAccount(
     session: Session | undefined,
@@ -1130,6 +1133,8 @@ export class Engine {
         requested: requested && !review,
         // A saved review reads only the newest chunks of its backlog, like a saved rotating pass.
         resumed: review ? reviewSaved(session) : resumed,
+        // agy takes a message of about 150 KB, and a text-only call cannot read a longer one.
+        maxPromptBytes: account.provider === 'gemini' ? GEMINI_MAINTENANCE_PROMPT_BYTES : undefined,
         daily: dailyRun,
         tailChunks: dailyRun
           ? dailyConfig.tailChunks

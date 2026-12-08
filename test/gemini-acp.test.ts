@@ -740,6 +740,23 @@ test('a message over agy limit is written whole to a file and sent with its star
   );
 });
 
+test('a text-only call over the message limit fails at once as budget, before any prompt is sent', async (t) => {
+  // agy would read the spill file with its read tool, 46,000 bytes at a time (measured 2026-12-05),
+  // and a text-only call has no budget for that.
+  const s = setup(t);
+  const prompt = 'x'.repeat(GEMINI_MESSAGE_LIMIT_BYTES + 1000);
+  await assert.rejects(
+    geminiAcpProvider.run(s.request('text', { prompt, toolless: true })),
+    (e) => {
+      assert.equal((e as ProviderFailure).kind, 'budget');
+      assert.match((e as Error).message, /text-only Gemini call cannot take/);
+      return true;
+    },
+  );
+  assert.equal(s.received('session/prompt').length, 0);
+  assert.ok(!fs.existsSync(path.join(s.cwd, 'history')), 'no spill file is written');
+});
+
 test('fitMessage cuts on character boundaries and leaves a short message alone', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fit-'));
   try {
