@@ -44,6 +44,7 @@ import { addTask, listTasks, taskHistory } from './scheduler.js';
 import { writePrivate } from './files.js';
 import { supervisedProviders } from './supervisor.js';
 import { testAccount, loginRefusal } from './account-test.js';
+import { readAccountUsage, recordUsage, usageJson, usageText } from './account-usage.js';
 import {
   addAccount,
   editAccount,
@@ -111,6 +112,7 @@ clawstrum maintenance status
 clawstrum account list | import [--move-tokens] [--force] | add ID codex|claude|gemini [--owner O --label L --model M --priority N --token-env VAR]
     | edit ID --FIELD VALUE | remove ID | set-token ID [--clear] (token read from stdin) | login ID [--device|--force]
     | test ID [--model M] | reset ID
+    | usage [ID] [--format json|text] [--record]  Read each account's weekly and 5-hour limit use now
 clawstrum status [SESSION]
 clawstrum switch SESSION ACCOUNT [--model M|default]  Set the conversation's account and model, no restart
 clawstrum stop|resume|reset SESSION
@@ -1010,12 +1012,24 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
         const result = await testAccount(config, account, { model });
         console.log(JSON.stringify(result, null, 2));
         if (!result.ok) process.exitCode = 1;
+      } else if (sub === 'usage') {
+        const id = rest[0] && !rest[0].startsWith('--') ? rest[0] : undefined;
+        const options = flags(id ? rest.slice(1) : rest);
+        const format = options.format ?? 'text';
+        if (format !== 'json' && format !== 'text')
+          throw new Error('account usage [ID] [--format json|text] [--record]');
+        const accounts = id ? [getAccount(config, id)] : config.accounts;
+        const usages = await Promise.all(accounts.map((a) => readAccountUsage(config, a)));
+        if (options.record === 'true') accounts.forEach((a, i) => recordUsage(pool, a, usages[i]!));
+        console.log(
+          format === 'json' ? JSON.stringify(usages.map(usageJson), null, 2) : usageText(usages),
+        );
       } else if (sub === 'reset') {
         pool.reset(required(rest[0], 'account reset ID'));
         console.log('Account cooldown cleared.');
       } else
         throw new Error(
-          'account list | import [--move-tokens] [--force] | add ID PROVIDER [--owner O --label L --model M --priority N --token-env VAR] | edit ID --FIELD VALUE | remove ID | set-token ID [--clear] (token on stdin) | login ID [--device|--force] | test ID [--model M] | reset ID',
+          'account list | import [--move-tokens] [--force] | add ID PROVIDER [--owner O --label L --model M --priority N --token-env VAR] | edit ID --FIELD VALUE | remove ID | set-token ID [--clear] (token on stdin) | login ID [--device|--force] | test ID [--model M] | usage [ID] [--format json|text] [--record] | reset ID',
         );
     } else if (command === 'maintenance') {
       if (sub && sub !== 'status') throw new Error('maintenance status');
