@@ -10,6 +10,7 @@ import {
   maintenanceBudget,
   reserveMaintenanceCall,
   MaintenanceDeferred,
+  type BudgetOptions,
 } from './maintenance-budget.js';
 import { memoryReviewDue, memoryReviewKey, requestMemoryReview } from './memory-review.js';
 import { ResearchWorkers } from './research/workers.js';
@@ -18,6 +19,7 @@ import { WorkAloneMonitor, workAloneActive } from './work-alone.js';
 import {
   consolidateMemory,
   consolidationCoverage,
+  clearDroppedReferenceBlocks,
   consolidationDroppedReferenceBlock,
 } from './consolidation.js';
 import {
@@ -134,6 +136,8 @@ function mcpInvocation(): string[] {
   const cli = path.join(path.dirname(sourceModule), development ? 'cli.ts' : 'cli.js');
   return development ? ['--import', import.meta.resolve('tsx'), cli, 'mcp'] : [cli, 'mcp'];
 }
+/** Metadata row prefix: `maintenance-attempt:<session id | shared>` = epoch ms of the last pass start. */
+const ATTEMPT_PREFIX = 'maintenance-attempt:';
 export class Engine {
   readonly active = new Map<string, Active>();
   readonly maintenance = new Map<
@@ -147,12 +151,40 @@ export class Engine {
   private maintenanceUsed(id: string): number {
     return [...this.maintenance.values()].filter((s) => s.accountId === id).length;
   }
+  /**
+   * The budget limit, pacing interval and options of one maintenance call. The scheduler's
+   * availability check and the reservation in runMaintenance both use this, so a pass the
+   * scheduler starts is not then deferred by a different rule (2026-11-28: a pass was started
+   * as if a call was free and the reservation refused it, every scan).
+   */
+  private maintenanceBudgetArgs(
+    priority: boolean,
+    daily: boolean,
+    continuation = false,
+    useReserve = false,
+  ): [limit: number, minIntervalMs: number, options: BudgetOptions] {
+    const m = this.config.runtime.maintenance;
+    return daily
+      ? [this.config.runtime.consolidation.daily.maxCallsPerDay, m.minIntervalMs, { daily: true }]
+      : [
+          m.maxCallsPerDay,
+          m.minIntervalMs,
+          {
+            priority,
+            reserve: m.requestedReserve,
+            ...(continuation ? { continuation } : {}),
+            ...(useReserve ? { useReserve } : {}),
+          },
+        ];
+  }
   /** Maintenance shares credential slots with leads and research subagents. */
   private runMaintenance(
     request: ProviderRequest,
     role = 'group_reviewer',
     priority = false,
     daily = false,
+    continuation = false,
+    useReserve: () => boolean = () => false,
   ): Promise<string> {
     if (request.controller.signal.aborted) return Promise.reject(request.controller.signal.reason);
     const used =
@@ -177,18 +209,13 @@ export class Engine {
     let id: string;
     try {
       // The daily consolidation pass counts against its own cap, never the shared one.
-      id = reserveMaintenanceCall(
-        this.store,
-        daily
-          ? this.config.runtime.consolidation.daily.maxCallsPerDay
-          : this.config.runtime.maintenance.maxCallsPerDay,
-        role,
-        Date.now(),
-        this.config.runtime.maintenance.minIntervalMs,
-        daily
-          ? { daily: true }
-          : { priority, reserve: this.config.runtime.maintenance.requestedReserve },
-      ).id;
+      const [limit, minIntervalMs, options] = this.maintenanceBudgetArgs(
+        priority,
+        daily,
+        continuation,
+        useReserve(),
+      );
+      id = reserveMaintenanceCall(this.store, limit, role, Date.now(), minIntervalMs, options).id;
     } catch (error) {
       return Promise.reject(error);
     }
@@ -310,6 +337,8 @@ export class Engine {
     readonly adapters: Record<ProviderName, Provider> = supervisedProviders,
   ) {
     initializeMaintenanceBudget(store);
+    // Saved passes blocked only by a dropped work reference resume now, not when first picked.
+    clearDroppedReferenceBlocks(store);
     initializeUsageLedger(store);
     this.pool = new AccountPool(
       config.accounts,
@@ -778,27 +807,68 @@ export class Engine {
       )
     );
   }
-  private maintenanceAvailable(now: number, priority = false): boolean {
+  private maintenanceAvailable(now: number, priority = false, useReserve = false): boolean {
+    return this.maintenanceSlotFree(now) && this.budgetAvailable(now, priority, false, useReserve);
+  }
+  /** True while any channel has a requested pass waiting; the reserve belongs to those passes. */
+  private requestedPassPending(): boolean {
     return (
-      this.maintenanceSlotFree(now) &&
-      maintenanceBudget(
-        this.store,
-        this.config.runtime.maintenance.maxCallsPerDay,
-        now,
-        this.config.runtime.maintenance.minIntervalMs,
-        { priority, reserve: this.config.runtime.maintenance.requestedReserve },
-      ).available
+      !!this.config.runtime.consolidation.enabled &&
+      !!this.store.get("SELECT key FROM metadata WHERE key GLOB 'consolidation-request:*' LIMIT 1")
     );
+  }
+  private budgetAvailable(
+    now: number,
+    priority: boolean,
+    daily: boolean,
+    useReserve = false,
+  ): boolean {
+    const [limit, minIntervalMs, options] = this.maintenanceBudgetArgs(
+      priority,
+      daily,
+      false,
+      useReserve,
+    );
+    return maintenanceBudget(this.store, limit, now, minIntervalMs, options).available;
   }
   /** Room under the daily consolidation pass's own call cap (separate from the shared one). */
   private dailyBudgetAvailable(now: number): boolean {
-    return maintenanceBudget(
-      this.store,
-      this.config.runtime.consolidation.daily.maxCallsPerDay,
-      now,
-      0,
-      { daily: true },
-    ).available;
+    return this.budgetAvailable(now, false, true);
+  }
+  /** Earliest time the saved backoff (in memory or in the database) lets this pass start. */
+  private maintenanceRetryAt(retryKey: string): number {
+    const saved = this.store.get<{ value: string }>(
+      'SELECT value FROM metadata WHERE key=?',
+      `maintenance-retry:${retryKey}`,
+    )?.value;
+    let retryAt = 0;
+    try {
+      retryAt = Number(JSON.parse(saved ?? '{}').retryAt) || 0;
+    } catch {
+      /* an unreadable backoff row means no backoff */
+    }
+    return Math.max(this.consolidationRetry.get(retryKey) ?? 0, retryAt);
+  }
+  /**
+   * The account a memory pass calls. A pass runs only on a provider that has a maintenance model
+   * configured (runtime.consolidation.models / memoryReview.models), as a review already does. A
+   * channel on a provider without one (for example Gemini) would otherwise run the pass on the
+   * channel's own lead model; agy then ran a tool in the text-only call and the pass failed with
+   * "completed-tool budget exhausted (1)" five times. Only when no other account is allowed for
+   * the channel (a provider-only channel) does the pass stay on the channel's own account.
+   */
+  private maintenanceAccount(
+    session: Session | undefined,
+    now: number,
+    pool: AccountPool,
+    config: { models: Partial<Record<string, string>> },
+  ) {
+    const account = this.choose(session, new Set(), now, pool);
+    if (!account || config.models[account.provider]) return account;
+    const unusable = new Set(
+      pool.accounts.filter((a) => !config.models[a.provider]).map((a) => a.id),
+    );
+    return this.choose(session, unusable, now, pool) ?? account;
   }
   private scheduleConsolidation(now: number): void {
     // A requested pass may use the reserved calls and ignores pacing; everything else may not.
@@ -810,6 +880,14 @@ export class Engine {
     const dailySlot = dailyEnabled && this.maintenanceSlotFree(now);
     if (!sharedOpen && !dailySlot) return;
     const generalAvailable = this.maintenanceAvailable(now);
+    // The requested-pass reserve is for requested passes. While none is waiting, a saved memory
+    // review may use it too; otherwise those calls sit unused while saved reviews wait (measured
+    // 2026-12-03: 4 saved reviews deferred with "reserved for requested passes" and no request
+    // pending). Routine reviews and passes still get only limit minus reserve.
+    const reserveAvailable =
+      !generalAvailable &&
+      !this.requestedPassPending() &&
+      this.maintenanceAvailable(now, false, true);
     // The scan below reads every session on every call; with many sessions that is hundreds
     // of point-queries per engine tick and stalls the event loop for seconds. Run the scan
     // itself at most once per scanIntervalMs; everything after this check is unchanged.
@@ -819,11 +897,67 @@ export class Engine {
       !!this.config.runtime.consolidation.enabled &&
       !!this.store.get('SELECT key FROM metadata WHERE key=?', consolidationRequestKey(id));
     // Channels with a pending compaction request go first, so a backlog elsewhere cannot hold them.
+    // The rest go in order of how long ago their last pass attempt started (oldest first, never
+    // attempted counts as oldest; ties keep newest session first), so one session whose pass is
+    // deferred again and again cannot hold the single maintenance slot ahead of all the others.
+    // One query reads every attempt time; the sort is stable.
+    const attemptedAt = new Map(
+      this.store
+        .all<{
+          key: string;
+          value: string;
+        }>("SELECT key,value FROM metadata WHERE key GLOB 'maintenance-attempt:*'")
+        .map((row) => [row.key.slice(ATTEMPT_PREFIX.length), Number(row.value) || 0] as const),
+    );
     const all = this.store.all<Session>('SELECT * FROM sessions ORDER BY created_at DESC');
+    const waiting = (s: Session | null) => attemptedAt.get(s?.id ?? 'shared') ?? 0;
+    // A saved pass that is still in progress (not a daily one) comes right after the requested
+    // ones, ahead of routine reviews and daily passes. Observed in practice: 13 such passes sat behind
+    // about 70 routine daily passes and a review every 10 minutes; they never finished.
+    const savedPasses = new Map(
+      this.store
+        .all<{
+          key: string;
+          value: string;
+        }>("SELECT key,value FROM metadata WHERE key GLOB 'consolidation:*'")
+        .map((row) => [row.key.slice('consolidation:'.length), row.value] as const),
+    );
+    const resumable = (s: Session | null) => {
+      const saved = s ? savedPasses.get(s.id) : undefined;
+      if (saved === undefined) return false;
+      try {
+        return JSON.parse(saved).daily !== true;
+      } catch {
+        return false;
+      }
+    };
+    // A saved consistency review (`memory-review:<id>`, no further colon: the `:coverage` and
+    // `:completed-at` rows are not saved passes) is in progress the same way. Measured 2026-12-02:
+    // 8 saved reviews got 1 call in 3 days, because 79 channels each took one small review call
+    // ahead of them and every deferral moved them to the back of the line.
+    const savedReviews = new Set(
+      this.store
+        .all<{
+          key: string;
+          value: string;
+        }>("SELECT key,value FROM metadata WHERE key GLOB 'memory-review:*'")
+        .flatMap((row) => {
+          const scope = row.key.slice('memory-review:'.length);
+          if (!scope || scope.includes(':')) return [];
+          try {
+            return typeof JSON.parse(row.value)?.cursor === 'number' ? [scope] : [];
+          } catch {
+            return [];
+          }
+        }),
+    );
+    const reviewSaved = (s: Session | null) => savedReviews.has(s?.id ?? 'shared');
+    const inProgress = (s: Session | null) => resumable(s) || reviewSaved(s);
+    const rest = [...all.filter((s) => !hasRequest(s.id)), null];
     const sessions: Array<Session | null> = [
       ...all.filter((s) => hasRequest(s.id)),
-      ...all.filter((s) => !hasRequest(s.id)),
-      null,
+      ...rest.filter((s) => inProgress(s)).sort((a, b) => waiting(a) - waiting(b)),
+      ...rest.filter((s) => !inProgress(s)).sort((a, b) => waiting(a) - waiting(b)),
     ];
     for (const session of sessions) {
       const sessionId = session?.id ?? null;
@@ -861,7 +995,8 @@ export class Engine {
         );
       // Requested passes outrank a due review and backlog catch-up: the lead's own summary is the
       // newest and most perishable memory input.
-      if (!requested && !generalAvailable && !dailySlot) continue;
+      const reviewAvailable = generalAvailable || (reserveAvailable && reviewSaved(session));
+      if (!requested && !reviewAvailable && !dailySlot) continue;
       const rotationDue =
         sessionId &&
         this.config.runtime.consolidation.enabled &&
@@ -871,27 +1006,47 @@ export class Engine {
             historyBytes(this.store, sessionId, consolidationCoverage(this.store, sessionId)) >=
               this.config.runtime.consolidation.thresholdBytes) ||
           // A saved pass in progress resumes as a rotating pass, unless it started as a daily pass.
-          (this.store.get('SELECT key FROM metadata WHERE key=?', `consolidation:${sessionId}`) &&
-            !dailyInProgress(this.store, sessionId)));
+          resumable(session));
       // Corrections must not wait behind a permanently due or retrying rotation. Once a review
       // commits its minInterval leaves room for rotation, which retains independent coverage.
-      const review =
+      // But a review that cannot run now (no shared calls, or backing off after failures) must not
+      // hold back a saved pass of the same channel: the pass runs instead.
+      const reviewDue =
         !requested &&
         this.config.runtime.memoryReview.enabled &&
         (this.store.get('SELECT key FROM metadata WHERE key=?', memoryReviewKey(sessionId)) ||
           memoryReviewDue(this.store, sessionId, this.config.runtime.memoryReview, now));
+      const resumed = !requested && !!sessionId && !!rotationDue && resumable(session);
+      const reviewBlocked =
+        !reviewAvailable || this.maintenanceRetryAt(`${workerKey}:review`) > now;
       // The daily pass (also for the shared scope) comes after a due review or rotation, and
-      // reads the same history once a day at most.
-      const dailyRun =
+      // reads the same history once a day at most. A saved daily pass in progress counts too.
+      // Only asked when it can matter: with no review due, or one that cannot run now.
+      const dailyCandidate =
         !requested &&
-        !review &&
         !rotationDue &&
         dailyEnabled &&
+        (!reviewDue || reviewBlocked) &&
         (dailyInProgress(this.store, sessionId) ||
           dailyPassDue(this.store, sessionId, dailyConfig, now));
+      // A review that cannot run now must not hold back a pass of the same scope, saved rotating or
+      // daily. Otherwise a scope whose review is due, with the shared calls it needs used up, never
+      // gets its daily pass attempted.
+      const review = reviewDue && !(reviewBlocked && (resumed || dailyCandidate));
+      const dailyRun = dailyCandidate && !review;
       if (!rotationDue && !review && !dailyRun) continue;
-      if (dailyRun ? !dailySlot : !requested && !generalAvailable) continue;
-      if (dailyRun && !this.dailyBudgetAvailable(now)) {
+      // A saved pass in progress uses the daily call bucket when the shared one is used up or
+      // paced, so it finishes instead of waiting behind reviews that take every shared call. Reviews
+      // keep the shared bucket to themselves; the pass takes only daily calls.
+      const resumedOnDaily = resumed && !review && !requested && !generalAvailable && dailySlot;
+      if (
+        dailyRun
+          ? !dailySlot
+          : !requested && !(review ? reviewAvailable : generalAvailable) && !resumedOnDaily
+      )
+        continue;
+      const dailyBucket = dailyRun || resumedOnDaily;
+      if (dailyBucket && !this.dailyBudgetAvailable(now)) {
         // Out of daily calls: this channel waits for the next window. Log it once per local day.
         const capKey = `consolidation-daily:${workerKey}:cap-logged`;
         const day = localDayHour(now, dailyConfig.timezone).day;
@@ -916,7 +1071,7 @@ export class Engine {
         this.store.get<{ value: string }>('SELECT value FROM metadata WHERE key=?', retryStateKey)
           ?.value ?? '{}',
       );
-      if (Math.max(this.consolidationRetry.get(retryKey) ?? 0, retryState.retryAt ?? 0) > now) {
+      if (this.maintenanceRetryAt(retryKey) > now) {
         // A pass saved as blocked only by a dropped work reference no longer fails for it; drop the
         // old backoff so it resumes now instead of after up to 24 hours.
         if (!review && consolidationDroppedReferenceBlock(this.store, sessionId)) {
@@ -935,7 +1090,7 @@ export class Engine {
       if (this.active.size + this.maintenance.size >= this.config.runtime.maxConcurrent) break;
       // Route the economical model before quota selection; its limits differ from the lead's.
       const pool = review ? this.memoryReviewPool : this.pool;
-      const account = this.choose(session ?? undefined, new Set(), now, pool);
+      const account = this.maintenanceAccount(session ?? undefined, now, pool, maintenanceConfig);
       if (!account) continue;
       ensureMemory(this.store, null, DEFAULT_AGENTS);
       if (sessionId) ensureMemory(this.store, sessionId);
@@ -950,6 +1105,12 @@ export class Engine {
         );
       const controller = new AbortController();
       this.consolidationWorkers.set(workerKey, controller);
+      // Remember when this session last got a turn, so the next scan serves the ones waiting longest.
+      this.store.exec(
+        'INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+        `${ATTEMPT_PREFIX}${workerKey}`,
+        String(Date.now()),
+      );
       const pass = consolidateMemory({
         store: this.store,
         sessionId,
@@ -960,6 +1121,8 @@ export class Engine {
         review: !!review,
         force: !!review || dailyRun || (requested && !review),
         requested: requested && !review,
+        // A saved review reads only the newest chunks of its backlog, like a saved rotating pass.
+        resumed: review ? reviewSaved(session) : resumed,
         daily: dailyRun,
         tailChunks: dailyRun
           ? dailyConfig.tailChunks
@@ -968,7 +1131,7 @@ export class Engine {
         rotate: !dailyRun,
         signal: controller.signal,
         canCommit: idle,
-        call: async ({ prompt, instructions, signal }) => {
+        call: async ({ prompt, instructions, signal, continuation }) => {
           const invocation = new AbortController();
           const abort = () => invocation.abort(signal.reason);
           signal.addEventListener('abort', abort, { once: true });
@@ -997,7 +1160,10 @@ export class Engine {
               },
               review ? 'memory-reviewer' : 'consolidator',
               requested && !review,
-              dailyRun,
+              dailyBucket,
+              continuation,
+              // Evaluated at each call: a request that arrives mid-review takes the reserve back.
+              () => !!review && reviewSaved(session) && !this.requestedPassPending(),
             );
           } finally {
             signal.removeEventListener('abort', abort);

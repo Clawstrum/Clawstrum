@@ -210,6 +210,52 @@ function clearRejection(state: Progress): void {
   ] as const)
     delete state[field];
 }
+/**
+ * Startup repair: every saved consolidation pass that is blocked only by a dropped work reference
+ * gets its rejection fields cleared and its `maintenance-retry:<id>:rotation` backoff reset, so
+ * it is due again at once instead of only when the scheduler happens to pick it. Rows are
+ * overwritten, never deleted, and the cleared values are archived first. Returns the cleared keys.
+ */
+export function clearDroppedReferenceBlocks(store: Store, now = Date.now()): Array<string | null> {
+  const cleared: Array<string | null> = [];
+  const rows = store.all<{ key: string; value: string }>(
+    "SELECT key,value FROM metadata WHERE key GLOB 'consolidation:*' AND key NOT GLOB 'consolidation:*:*'",
+  );
+  for (const row of rows) {
+    let state: Progress;
+    try {
+      state = JSON.parse(row.value);
+    } catch {
+      continue;
+    }
+    if (!state || typeof state !== 'object' || !isDroppedReferenceBlock(state)) continue;
+    const scope = row.key.slice('consolidation:'.length);
+    const sessionId = scope === 'shared' ? null : scope;
+    if (sessionId && !store.get('SELECT id FROM sessions WHERE id=?', sessionId)) continue;
+    store.transaction(() => {
+      archiveRecord(store, {
+        id: `consolidation-block-cleared:${scope}:${state.id ?? 'none'}:${now}`,
+        sessionId,
+        kind: 'consolidation_block_cleared',
+        content: {
+          reason: 'blocked only by a dropped work reference, which no longer rejects',
+          rejections: state.rejections,
+          lastError: state.lastError,
+          rejectedCursor: state.rejectedCursor,
+          rejectedOffset: state.rejectedOffset,
+          blockedUntil: state.blockedUntil,
+        },
+      });
+      clearRejection(state);
+      save(store, row.key, state);
+      const retryKey = `maintenance-retry:${scope}:rotation`;
+      if (store.get('SELECT key FROM metadata WHERE key=?', retryKey))
+        save(store, retryKey, { failures: 0, retryAt: 0 });
+    });
+    cleared.push(sessionId);
+  }
+  return cleared;
+}
 export function consolidationCoverage(store: Store, sessionId: string | null): number {
   return Number(
     store.get<{ value: string }>(
@@ -324,6 +370,7 @@ function skipToTail(
   source: string,
   chars: number,
   cause = 'A pass requested by a compaction',
+  review = false,
 ): void {
   let total = 0,
     before = Number.MAX_SAFE_INTEGER;
@@ -348,7 +395,9 @@ function skipToTail(
             id: `consolidation-skip:${state.id}:${state.cursor}:${state.offset}:${row.seq}`,
             sessionId,
             kind: 'coverage',
-            content: `${cause} summarized only the newest ${chars} characters of history. History sequences ${skipped.from}-${skipped.through} were not summarized into memory by this pass; they remain in raw history and are retrievable with history search/read.`,
+            content: review
+              ? `${cause} checked memory against only the newest ${chars} characters of history. History sequences ${skipped.from}-${skipped.through} were not checked by this review; they remain in raw history and are retrievable with history search/read.`
+              : `${cause} summarized only the newest ${chars} characters of history. History sequences ${skipped.from}-${skipped.through} were not summarized into memory by this pass; they remain in raw history and are retrievable with history search/read.`,
           });
           state.cursor = row.seq;
           state.offset = 0;
@@ -377,6 +426,9 @@ export interface ConsolidationCall {
   instructions: string;
   signal: AbortSignal;
   id: string;
+  /** False for the first model call of this run (starting a pass is paced); true for every later
+   * call of the same run, so a running pass is not interrupted by the pacing interval. */
+  continuation: boolean;
 }
 /** A resumable full-coverage pass. No total-history cap; per-request limits partition, never sample.
  * An incomplete/failed pass leaves coverage and the native session untouched. */
@@ -394,6 +446,12 @@ export async function consolidateMemory(input: {
    * skips an older backlog (with a coverage record), so it finishes in a bounded number of calls. */
   requested?: boolean;
   tailChunks?: number;
+  /** A saved rotating pass or saved consistency review resumed after an earlier run left it
+   * unfinished. Like a requested pass it reads only the newest `tailChunks` chunks of what is left.
+   * Measured 2026-11-30: 13 such passes had 15 to 390 calls of backlog each (about 1,500 in
+   * total); they took every freed call for days and no routine daily pass ran. Every call did save
+   * a chunk; there were just too many. Measured 2026-12-02: 8 saved reviews had 1 to 13 calls each. */
+  resumed?: boolean;
   /** The once-a-day pass: reads user-visible exchanges, notes and claims (not tool transport),
    * checks and shrinks memory, and never rotates (the caller passes rotate:false). */
   daily?: boolean;
@@ -595,21 +653,39 @@ export async function consolidateMemory(input: {
     state.referenceParser = 2;
     save(store, name, state);
   }
-  if ((input.requested || daily) && !review && state.phase === 'processing' && !state.rebase)
-    skipToTail(
-      store,
-      sessionId,
-      name,
-      state,
-      source,
-      config.chunkChars * (input.tailChunks ?? 2),
-      daily && !input.requested ? 'The daily pass' : 'A pass requested by a compaction',
-    );
+  // Bound the backlog before the first chunk, and again right after a rebase chunk: a rebase
+  // reconciles memory first (no skip then), and without the second call the rest of that run
+  // would read the old backlog at full price.
+  const boundBacklog = () => {
+    // A review is bounded only when it resumes a saved state. A fresh review starts at the last
+    // coverage and is normally small; a resumed one with a big backlog is the stuck case
+    // (measured 2026-12-02: 8 saved reviews, 1 to 13 calls each, got 1 call in 3 days).
+    const bounded = review ? input.resumed === true : input.requested || input.resumed || daily;
+    if (bounded && state!.phase === 'processing' && !state!.rebase)
+      skipToTail(
+        store,
+        sessionId,
+        name,
+        state!,
+        source,
+        config.chunkChars * (input.tailChunks ?? 2),
+        review
+          ? 'A resumed consistency review'
+          : input.requested
+            ? 'A pass requested by a compaction'
+            : daily
+              ? 'The daily pass'
+              : 'A resumed pass',
+        review,
+      );
+  };
+  boundBacklog();
   const controller = new AbortController();
   const abort = () => controller.abort(input.signal?.reason);
   input.signal?.addEventListener('abort', abort, { once: true });
   if (input.signal?.aborted) abort();
   const initialChunks = state.processed;
+  let calledThisRun = false;
   let rejectedChunk: string | undefined;
   const deadline = new Error('Consolidation pass time budget reached; progress is saved');
   const timer = setTimeout(() => controller.abort(deadline), config.timeoutMs);
@@ -915,7 +991,9 @@ export async function consolidateMemory(input: {
             CONSOLIDATION_INSTRUCTIONS +
             (review ? MEMORY_REVIEW_INSTRUCTIONS : daily ? DAILY_CONSOLIDATION_INSTRUCTIONS : ''),
           signal: controller.signal,
+          continuation: calledThisRun,
         });
+        calledThisRun = true;
         archiveRecord(store, {
           id: `${review ? 'memory-review' : 'consolidation'}-attempt:${attempt}`,
           sessionId,
@@ -1159,6 +1237,7 @@ export async function consolidateMemory(input: {
       state.cursor = next.cursor;
       state.offset = next.offset;
       state.processed++;
+      const wasRebase = state.rebase === true;
       delete state.rebase;
       if (!review)
         for (const reference of workReferences(result.sections['Current work']))
@@ -1184,6 +1263,7 @@ export async function consolidateMemory(input: {
       delete state.blockedDelayMs;
       delete state.blockedRejections;
       save(store, name, state);
+      if (wasRebase) boundBacklog();
     }
     return 'pending';
   } catch (error) {
