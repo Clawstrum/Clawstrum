@@ -51,6 +51,14 @@ export interface WorkerProfile {
    * skipped for this subagent only, so the request is tried on every other account of its provider
    * instead of being replaced by another model. */
   modelRefusedBy?: string[];
+  /** The account named with research_delegate account=..., which the subagent is held to. */
+  requestedAccount?: string;
+  /** The account and model of the conversation that delegated, read at delegation time. A subagent
+   * with no account, provider or model of its own runs on these. */
+  callerAccount?: string;
+  callerModel?: string;
+  /** Set when the caller's account was out of quota and the subagent started on another one. */
+  accountFallback?: { from: string; to: string; at: number };
   /** Why a queued subagent has not started, recorded once per reason for the progress check. */
   waiting?: { reason: 'memory' | 'capacity'; detail: string; since: number };
 }

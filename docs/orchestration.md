@@ -26,6 +26,8 @@ The lead calls `research_delegate`. The same `key` returns the same subagent ins
 
 - `context` says what the work is for and any constraint you stated. Under 40 characters is refused unless `research.workers.requireContext` is `false`.
 - `research.workers.briefContext` (on by default) adds the channel's goal from memory (or your saved decisions) and the last 40 messages from both sides to every `BRIEF.md`. Limits are in the [configuration reference](research.md#configuration-reference).
+- With no `account`, `provider` or `model`, a subagent runs on the account and model of the conversation that delegated it, read when it delegates. If that account is out of quota, the subagent starts through normal routing with the role's models and the lead is woken with a notice (`accountFallback` in the subagent profile). A busy account (its `maxConcurrent` is full) is waited for, not replaced. `workers.account`, when set, takes precedence over this default.
+- `account` (an account id such as `PERSONAL`) holds a subagent to that one account. Its provider is the account's provider, its model defaults to the account's own model (an explicit `model` is also accepted), and it waits for that account's free slot or quota. It never moves to another account, not even after a quota failure while it runs. An unknown id, or a `provider` that does not match the account, is refused. `resumeFrom` keeps the previous subagent's account unless a new `account` is given. The request is recorded as `requestedAccount` in the subagent profile.
 - `provider`, `model` and `effort` override the role for one task. A model needs its provider. If no account can take it, the request waits. Clawstrum never swaps in another model or provider, and subagents don't use the lead's `modelFallbacks`.
 - `artifact` names the file a checker or reviewer judges (see below).
 - `resumeFrom` continues an ended subagent (see [Steering and continuing subagents](#steering-and-continuing-subagents)).
@@ -110,7 +112,7 @@ A subagent running when Clawstrum stops continues its own conversation on the sa
 
 ## Quota continuation
 
-When a running subagent's account hits a quota, the subagent moves, under the same id, to another account of the same provider. It starts a fresh context from its old files, and the lead is woken. This happens at most `workers.quotaContinues` (2) times. Past that, or with no other account, it fails with the quota's reset time if known. An authentication failure fails it right away.
+When a running subagent's account hits a quota (unless it was given `account`), the subagent moves, under the same id, to another account of the same provider. It starts a fresh context from its old files, and the lead is woken. This happens at most `workers.quotaContinues` (2) times. Past that, or with no other account, it fails with the quota's reset time if known. An authentication failure fails it right away.
 
 ## Thinker, checker and reviewer
 

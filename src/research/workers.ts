@@ -9,6 +9,7 @@ import { canonicalPath, configSchema, type Config } from '../config.js';
 import type { Store } from '../store.js';
 import type { Account, Provider, ProviderName } from '../types.js';
 import { AccountPool, classifyError, isModelRefusal } from '../accounts.js';
+import { getModelOverride, withModelOverride } from '../account-routing.js';
 import { accountEnvironment } from '../providers.js';
 import { writePrivate } from '../files.js';
 import { bounded, hostTimeZone, readSkills, skillCatalog, skillHints } from '../context.js';
@@ -41,6 +42,8 @@ export const delegationSchema = z
     role: z.string().min(1),
     provider: z.enum(['claude', 'codex', 'gemini']).optional(),
     model: z.string().min(1).max(200).optional(),
+    /** Run only on this configured account (strict: wait for its capacity, never fall back). */
+    account: z.string().min(1).max(200).optional(),
     effort: z.enum(['low', 'medium', 'high', 'xhigh', 'max']).optional(),
     brief: z.string().min(1).max(30000),
     paths: z.array(z.string()).max(100).default([]),
@@ -129,10 +132,6 @@ export function delegate(
   const spec = delegationSchema.parse(input);
   if (!config.research.workers.roles[spec.role])
     throw new Error(`Unknown research role: ${spec.role}`);
-  if (spec.model && !spec.provider)
-    throw new Error('A subagent model override needs provider=claude|codex|gemini');
-  if (spec.provider && !config.accounts.some((a) => a.provider === spec.provider))
-    throw new Error(`No configured ${spec.provider} account for this subagent`);
   if (spec.resumeFrom) {
     const previous = store.get<Delegation>(
       'SELECT * FROM delegations WHERE id=? AND session_id=?',
@@ -141,7 +140,29 @@ export function delegate(
     );
     if (!previous || !['completed', 'failed', 'cancelled'].includes(previous.status))
       throw new Error('resumeFrom requires an ended subagent in this conversation');
+    // A continuation stays on the account its predecessor was pinned to, unless a new one is given.
+    if (!spec.account) {
+      const before = delegationSchema.safeParse(JSON.parse(previous.spec_json));
+      if (before.success && before.data.account) spec.account = before.data.account;
+    }
   }
+  if (spec.account) {
+    const named = config.accounts.find((a) => a.id === spec.account);
+    if (!named)
+      throw new Error(
+        `Unknown account ${spec.account} for this subagent; configured accounts: ${config.accounts.map((a) => a.id).join(', ') || 'none'}`,
+      );
+    if (spec.provider && spec.provider !== named.provider)
+      throw new Error(
+        `Account ${named.id} is a ${named.provider} account, not ${spec.provider}; drop provider or choose another account`,
+      );
+    // The account decides the provider; a model not given defaults to the account's own model.
+    spec.provider = named.provider;
+  }
+  if (spec.model && !spec.provider)
+    throw new Error('A subagent model override needs provider=claude|codex|gemini');
+  if (spec.provider && !config.accounts.some((a) => a.provider === spec.provider))
+    throw new Error(`No configured ${spec.provider} account for this subagent`);
   spec.paths = spec.paths.map((p) => path.resolve(store.session(sessionId).workspace, p));
   if (spec.artifact)
     spec.artifact = path.resolve(store.session(sessionId).workspace, spec.artifact);
@@ -184,9 +205,34 @@ export function delegate(
       JSON.stringify(config),
       Date.now(),
     );
+    const caller = callerRoute(store, sessionId, config.accounts);
+    patchWorkerProfile(store, id, {
+      ...(spec.account ? { requestedAccount: spec.account } : {}),
+      ...(caller ? { callerAccount: caller.account, callerModel: caller.model } : {}),
+    });
     const row = store.get<Delegation>('SELECT * FROM delegations WHERE id=?', id)!;
     return advisory ? { ...row, advisory } : row;
   });
+}
+/**
+ * The account and model of the conversation that is delegating, read when it delegates. A subagent
+ * with no account, provider or model of its own runs on these, so it works on what its caller uses.
+ */
+export function callerRoute(
+  store: Store,
+  sessionId: string,
+  accounts: Account[],
+): { account: string; model?: string } | undefined {
+  const session = store.session(sessionId);
+  const id = session.active_account ?? session.preferred_account;
+  const account = id ? accounts.find((a) => a.id === id) : undefined;
+  if (!account) return undefined;
+  const override = getModelOverride(store, sessionId);
+  const model =
+    (session.active_account === account.id ? session.active_model : null) ??
+    (override?.account === account.id ? override.model : undefined) ??
+    account.model;
+  return { account: account.id, ...(model ? { model } : {}) };
 }
 /** Declared write scopes coordinate shared files, without imposing a filesystem sandbox. */
 export function writeScopesOverlap(left: string[], right: string[]): boolean {
@@ -520,55 +566,148 @@ export class ResearchWorkers {
       }
       // Select on the subagent model's entitlements, before choosing an account. Keep the lead's
       // known bucket catalog so an Opus-only cooldown need not block a Haiku subagent.
-      const role = delegationRole(saved, spec);
-      const poolKey = JSON.stringify({ role, provider: spec.provider });
-      let pool = this.rolePools.get(poolKey);
-      if (!pool) {
-        pool = new AccountPool(
-          this.config.accounts
-            .filter((a) => !spec.provider || a.provider === spec.provider)
-            .map((a) => workerAccount(a, role)),
-          this.store,
-          this.pool.cooldownMs,
-          this.pool.strainThreshold,
-          this.config.accounts,
-        );
-        this.rolePools.set(poolKey, pool);
-      }
-      if (pinned) for (const a of this.config.accounts) if (a.id !== pinned) excluded.add(a.id);
-      // An account that answered this explicit model request with model_not_found will answer the
-      // same way again, so it is skipped for this delegation only; other models still use it.
-      const refused = new Set(profile?.modelRefusedBy ?? []);
-      for (const id of refused) excluded.add(id);
-      const account = pool.choose(
-        pinned ?? saved.research.workers.account ?? session.preferred_account,
-        pinned ? null : session.active_account,
-        excluded,
-      );
-      if (!account) {
-        if (
-          pinned ||
-          pool.choose(
-            saved.research.workers.account ?? session.preferred_account,
-            session.active_account,
-            refused,
-          )
-        )
-          this.waiting(
-            row,
-            'capacity',
-            pinned
-              ? `waiting for account ${pinned}, which holds its conversation, to have a free slot or quota`
-              : 'every eligible account is at its maxConcurrent, counting lead conversations and other subagents',
+      const baseRole = delegationRole(saved, spec);
+      // A subagent that names an account is held to it. One that names no account, provider or model
+      // runs on the account and model of the conversation that delegated it, and moves elsewhere
+      // only when that account is out of quota. Anything else uses the role's models.
+      let target: { id: string; model: string | undefined; strict: boolean } | undefined;
+      if (spec.account) {
+        const named = this.config.accounts.find((a) => a.id === spec.account);
+        target = {
+          id: spec.account,
+          model: (pinned ? profile?.model : undefined) ?? spec.model ?? named?.model,
+          strict: true,
+        };
+      } else if (
+        !spec.provider &&
+        !spec.model &&
+        !saved.research.workers.account &&
+        profile?.callerAccount &&
+        this.config.accounts.some((a) => a.id === profile.callerAccount)
+      )
+        target = {
+          id: profile.callerAccount,
+          model: profile.callerModel,
+          strict: !!pinned && pinned === profile.callerAccount,
+        };
+      if (target && !this.config.accounts.some((a) => a.id === target!.id)) {
+        this.store.transaction(() => {
+          this.store.exec(
+            "UPDATE delegations SET status='failed',error=?,ended_at=? WHERE id=? AND status='queued'",
+            `Account ${target!.id}, which this subagent is pinned to, is not configured`,
+            Date.now(),
+            row.id,
           );
-        else
+          closeWorkerSteers(this.store, row.id);
           researchWake(
             this.store,
             row.session_id,
-            `research-capacity:${row.session_id}:${Math.floor(Date.now() / 3600000)}:${row.id}`,
-            `Research subagent ${row.id} is queued for ${spec.provider ?? 'a configured provider'}${spec.model ? ` / ${spec.model}` : ` using the ${spec.role} role model`}: no eligible account is available. Explicit model requests are preserved. Use research_status to inspect or cancel it.`,
+            `worker:${row.id}`,
+            `Subagent ${row.id} could not start: account ${target!.id} is not configured. Use research_delegate with a configured account.`,
           );
+        });
         continue;
+      }
+      if (target && pinned && pinned !== target.id) target = undefined;
+      const busy = new Set(excluded);
+      let account: Account | undefined;
+      let role = baseRole;
+      let fellBackFrom: string | undefined;
+      if (target) {
+        const base = this.config.accounts.find((a) => a.id === target!.id)!;
+        const targetRole = {
+          ...baseRole,
+          models: { ...baseRole.models, [base.provider]: target.model },
+        };
+        const poolKey = JSON.stringify({
+          role: targetRole,
+          provider: base.provider,
+          account: base.id,
+          model: target.model ?? null,
+        });
+        let pool = this.rolePools.get(poolKey);
+        if (!pool) {
+          pool = new AccountPool(
+            [
+              workerAccount(
+                target.model ? withModelOverride(base, target.model) : base,
+                targetRole,
+              ),
+            ],
+            this.store,
+            this.pool.cooldownMs,
+            this.pool.strainThreshold,
+            this.config.accounts,
+          );
+          this.rolePools.set(poolKey, pool);
+        }
+        // A model this account refused for this subagent is skipped like any other unavailable route.
+        const skipped = new Set(busy);
+        for (const id of profile?.modelRefusedBy ?? []) skipped.add(id);
+        account = pool.choose(target.id, null, skipped);
+        if (account) role = targetRole;
+        else if (target.strict || busy.has(target.id)) {
+          // Busy (its maxConcurrent is full) or pinned: wait for this account, never use another.
+          this.waiting(
+            row,
+            'capacity',
+            busy.has(target.id)
+              ? `waiting for account ${target.id} to have a free slot (its maxConcurrent is full, counting lead conversations and other subagents)`
+              : `waiting for account ${target.id}, which this subagent is held to, to have quota`,
+          );
+          continue;
+        } else fellBackFrom = target.id;
+      }
+      if (!account) {
+        const poolKey = JSON.stringify({ role, provider: spec.provider });
+        let pool = this.rolePools.get(poolKey);
+        if (!pool) {
+          pool = new AccountPool(
+            this.config.accounts
+              .filter((a) => !spec.provider || a.provider === spec.provider)
+              .map((a) => workerAccount(a, role)),
+            this.store,
+            this.pool.cooldownMs,
+            this.pool.strainThreshold,
+            this.config.accounts,
+          );
+          this.rolePools.set(poolKey, pool);
+        }
+        if (pinned) for (const a of this.config.accounts) if (a.id !== pinned) excluded.add(a.id);
+        // An account that answered this explicit model request with model_not_found will answer the
+        // same way again, so it is skipped for this delegation only; other models still use it.
+        const refused = new Set(profile?.modelRefusedBy ?? []);
+        for (const id of refused) excluded.add(id);
+        account = pool.choose(
+          pinned ?? saved.research.workers.account ?? session.preferred_account,
+          pinned ? null : session.active_account,
+          excluded,
+        );
+        if (!account) {
+          if (
+            pinned ||
+            pool.choose(
+              saved.research.workers.account ?? session.preferred_account,
+              session.active_account,
+              refused,
+            )
+          )
+            this.waiting(
+              row,
+              'capacity',
+              pinned
+                ? `waiting for account ${pinned}, which holds its conversation, to have a free slot or quota`
+                : 'every eligible account is at its maxConcurrent, counting lead conversations and other subagents',
+            );
+          else
+            researchWake(
+              this.store,
+              row.session_id,
+              `research-capacity:${row.session_id}:${Math.floor(Date.now() / 3600000)}:${row.id}`,
+              `Research subagent ${row.id} is queued for ${spec.provider ?? 'a configured provider'}${spec.model ? ` / ${spec.model}` : ` using the ${spec.role} role model`}: no eligible account is available. Explicit model requests are preserved. Use research_status to inspect or cancel it.`,
+            );
+          continue;
+        }
       }
       if (
         !this.store.exec(
@@ -581,6 +720,25 @@ export class ResearchWorkers {
         continue;
       this.recentStarts.push(Date.now());
       if (profile?.waiting) patchWorkerProfile(this.store, row.id, { waiting: undefined });
+      if (fellBackFrom) {
+        const notice = `Subagent ${row.id} was meant to run on ${fellBackFrom}, the account of the conversation that started it, but ${fellBackFrom} is out of quota or unavailable. It runs on ${account.id} (${account.model ?? 'provider default'}) instead.`;
+        patchWorkerProfile(this.store, row.id, {
+          accountFallback: { from: fellBackFrom, to: account.id, at: Date.now() },
+        });
+        this.store.event(row.session_id, null, 'research_worker_account_fallback', {
+          id: row.id,
+          from: fellBackFrom,
+          to: account.id,
+        });
+        // A move after a quota failure mid-run already wakes the lead with its own notice.
+        if (!profile?.quotaContinuing)
+          researchWake(
+            this.store,
+            row.session_id,
+            `worker-account-fallback:${row.id}:${fellBackFrom}:${account.id}`,
+            notice,
+          );
+      }
       const state: Running = {
         accountId: account.id,
         sessionId: row.session_id,
@@ -591,7 +749,7 @@ export class ResearchWorkers {
         finished: false,
       };
       this.active.set(row.id, state);
-      state.promise = this.run(row, saved, account, state)
+      state.promise = this.run(row, saved, account, state, role)
         .catch((error) => {
           this.store.event(row.session_id, null, 'research_worker_error', {
             id: row.id,
@@ -671,9 +829,15 @@ export class ResearchWorkers {
       : '';
     return body ? bounded(body, limit, true) : '';
   }
-  private async run(row: Delegation, config: Config, account: Account, state: Running) {
+  private async run(
+    row: Delegation,
+    config: Config,
+    account: Account,
+    state: Running,
+    routedRole?: ReturnType<typeof delegationRole>,
+  ) {
     const spec = delegationSchema.parse(JSON.parse(row.spec_json));
-    const role = delegationRole(config, spec);
+    const role = routedRole ?? delegationRole(config, spec);
     const session = this.store.session(row.session_id);
     const startedAt = Date.now();
     const fileHolds = config.research.workers.fileHolds;
@@ -1028,9 +1192,12 @@ export class ResearchWorkers {
       if (failure.kind === 'quota' && !this.stopping) {
         const cap = config.research.workers.quotaContinues;
         const already = before?.quotaContinues ?? 0;
-        const elsewhere = this.config.accounts.some(
-          (a) => (!spec.provider || a.provider === spec.provider) && a.id !== routed.id,
-        );
+        // A subagent held to one account (account=...) is never moved to another.
+        const elsewhere =
+          !spec.account &&
+          this.config.accounts.some(
+            (a) => (!spec.provider || a.provider === spec.provider) && a.id !== routed.id,
+          );
         if (elsewhere && already < cap) {
           quotaContinued = true;
           this.store.transaction(() => {
@@ -1046,7 +1213,7 @@ export class ResearchWorkers {
             });
           });
         } else if (!elsewhere) {
-          error = `The ${routed.id} account reached its provider quota; no other account was free.${failure.retryAt ? ` It resets at ${new Date(failure.retryAt).toISOString()}.` : ''}`;
+          error = `The ${routed.id} account reached its provider quota; ${spec.account ? 'this subagent is held to it (account=' + spec.account + '), so it was not moved' : 'no other account was free'}.${failure.retryAt ? ` It resets at ${new Date(failure.retryAt).toISOString()}.` : ''}`;
         } else {
           error = `${error} The subagent's automatic quota-continuation limit (${already} of ${cap}) has been reached; inspect partial artifacts before retrying.`;
         }
@@ -1056,6 +1223,7 @@ export class ResearchWorkers {
       if (
         spec.model &&
         spec.provider &&
+        !spec.account &&
         isModelRefusal(failure) &&
         !this.stopping &&
         !resumeId &&

@@ -613,6 +613,9 @@ export function renderDashboardPosts(data: DashboardData): DashboardPost[] {
     ([roleName, role]) =>
       `${roleName}: ${role.description}; claude=${role.models.claude ?? 'unset'}, codex=${role.models.codex ?? 'unset'}, gemini=${role.models.gemini ?? 'unset'}; effort=${role.effort}; maxTurns=${role.maxTurns || 'unlimited'}`,
   );
+  roleLines.unshift(
+    "Models below are fallbacks: a subagent with no account, provider or model runs on its caller's account and model, and research_delegate account=<id> holds it to one account.",
+  );
   posts.push({
     key: 'subagent-roles',
     title: title('Subagent roles'),
