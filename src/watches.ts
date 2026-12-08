@@ -289,7 +289,7 @@ export class WatchMonitor {
           sessionId,
           author: 'Clawstrum watcher',
           kind: 'task',
-          content: `Hourly status: nothing has been sent in this conversation for ${Math.round((now - Math.max(since, sent)) / 60000)} minutes while these watches are still pending: ${watches.map((w) => w.key).join(', ')}. Check the actual state of what they wait on and send one short status line: what is done, what is left, and a new ETA if the old one no longer holds. If nothing anyone here is waiting on is still running, or they asked for no updates, reply with only the word CLAWSTRUM_QUIET.`,
+          content: `Hourly status: nothing has been sent in this conversation for ${Math.round((now - Math.max(since, sent)) / 60000)} minutes while these watches are still pending: ${watches.map((w) => w.key).join(', ')}. Check the actual state of what they wait on and send one short status line: what is done, what is left, and a new ETA if the old one no longer holds. Do not repeat a question you already asked that is still unanswered: if it is about work they already asked for and is cheap to undo (for example moving waiting work onto an idle server we hold), do it now and report it; otherwise leave it out. If nothing anyone here is waiting on is still running, or they asked for no updates, reply with only the word CLAWSTRUM_QUIET.`,
           at: now,
         });
         this.store.event(sessionId, null, 'watch_status', {

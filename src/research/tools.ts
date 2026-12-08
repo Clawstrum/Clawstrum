@@ -275,7 +275,19 @@ export async function researchTool(
     case 'research_steer': {
       if (ctx.worker) throw new Error('Only the lead may steer research subagents');
       const input = schemas[name].parse(raw);
-      return steerWorker(store, sessionId, input.id, `${ctx.scope}:${input.key}`, input.message);
+      const steered = steerWorker(
+        store,
+        sessionId,
+        input.id,
+        `${ctx.scope}:${input.key}`,
+        input.message,
+      );
+      // The progress-check wake lets the lead's returned text through only after a correction.
+      store.event(sessionId, ctx.runId ?? null, 'worker_correction', {
+        tool: 'research_steer',
+        id: input.id,
+      });
+      return steered;
     }
     case 'research_cluster': {
       const input = schemas[name].parse(raw);
@@ -342,8 +354,13 @@ export async function researchTool(
               input.id!,
               sessionId,
             ).changes
-          )
+          ) {
             closeWorkerSteers(store, input.id!);
+            store.event(sessionId, ctx.runId ?? null, 'worker_correction', {
+              tool: 'research_status.cancelWorker',
+              id: input.id,
+            });
+          }
         });
       }
       if (input.query !== undefined && collection !== 'notes')

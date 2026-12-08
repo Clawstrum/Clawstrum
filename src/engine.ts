@@ -2145,7 +2145,28 @@ export class Engine {
                 this.store.recentAgentSend(session.id, Date.now() - SENT_ECHO_WINDOW_MS)));
           if (wakeEcho)
             this.store.event(session.id, run.id, 'wake_echo_suppressed', { text: reply });
-          const quiet = (!!result.trim() && !reply) || wakeEcho;
+          // A subagent progress check asks for a reply only when the lead stopped or corrected a
+          // subagent. In one deployment such checks returned 4 "subagent is fine" texts to the
+          // user after an instruction said to return only the silence marker. Returned text is
+          // dropped unless this run steered or cancelled a subagent (worker_correction event) or
+          // sent a message or file itself (outbox row of this answer).
+          const workerCheckSilent =
+            messages.length > 0 &&
+            messages.every((m) => m.id.startsWith('research:worker-check:')) &&
+            !!reply &&
+            !sent &&
+            !this.store.hasOutput(run.logical_id) &&
+            !this.store.get(
+              "SELECT 1 FROM events WHERE run_id=? AND type='worker_correction' LIMIT 1",
+              run.id,
+            );
+          if (workerCheckSilent)
+            this.store.event(session.id, run.id, 'worker_check_final_suppressed', {
+              reason: 'worker-check-no-correction',
+              chars: reply.length,
+              text: reply.slice(0, 300),
+            });
+          const quiet = (!!result.trim() && !reply) || wakeEcho || workerCheckSilent;
           // Only a person's request must get an answer. Otherwise two bots in one channel answer each
           // other's status notes. A run whose inputs are all wakes or bot messages has no person
           // waiting on it.
