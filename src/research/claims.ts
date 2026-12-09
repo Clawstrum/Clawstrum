@@ -5,6 +5,7 @@ import { archiveRecord, historyHash, type HistoryRecord } from '../history.js';
 import { ensureMemory, observeMemory, updateMemory } from '../memory.js';
 import { requestMemoryReview } from '../memory-review.js';
 import { claimSchema, fingerprint, type Claim, type Observation } from './evidence.js';
+import { repairManagedMarkers } from '../managed-blocks.js';
 
 export interface ClaimRecord {
   spec: Claim;
@@ -213,7 +214,15 @@ export function renderClaimStatus(store: Store, session: string) {
   ensureMemory(store, session);
   const doc = observeMemory(store, session);
   const section = doc.sections.find((s) => s.name === 'Research state')!;
-  const body = doc.text.slice(section.body, section.end).trim();
+  let body = doc.text.slice(section.body, section.end).trim();
+  const repaired = repairManagedMarkers(body, { regenerate: 'claim-evidence' });
+  if (repaired.repairs.length) {
+    body = repaired.text.trim();
+    store.event(session, null, 'managed_block_repaired', {
+      block: 'claim-evidence',
+      cases: repaired.repairs.map((r) => `${r.case}:${r.block}`),
+    });
+  }
   const begin = '<!-- clawstrum:claim-evidence:start -->',
     end = '<!-- clawstrum:claim-evidence:end -->';
   const a = body.indexOf(begin),

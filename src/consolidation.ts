@@ -10,6 +10,7 @@ import {
 } from './memory-review.js';
 import { readGroupsContext } from './groups/context.js';
 import { parseMemory } from './memory.js';
+import { repairManagedMarkers } from './managed-blocks.js';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -100,7 +101,7 @@ When rebasing is true, the source chunk contains the latest authoritative own/sh
 Output exactly {"chunk":"the supplied chunk identifier","sections":{"Working understanding":"markdown","Current work":"markdown","Research state":"markdown"},"sources":["supplied ref labels supporting changes"]}.
 Prefer the short ref labels supplied on sourceParts, memoryReferences and retrievedEvidence (s1, m1, e1, etc.) in sources, resolvedWork.source and lookup.historyId. In section prose cite them as [source:s1]. The harness expands these labels into permanent history IDs before saving; never invent a label. The m labels identify verified current/shared memory citations or protected-work evidence; retrieve them if additional evidence is needed. Long IDs remain valid, but do not transcribe or guess them when a short ref is available.
 Each response replaces the provisional current state, so carry forward all still-valid facts from previous chunks and existing memory. Process the entire supplied chunk, including its middle. Partial record segments are labeled and continue in the next request.
-Keep the current-state notes concise: summarize conclusions and next actions instead of copying long code, file inventories, intermediate readings or episode-by-episode accounts. Detailed supporting material remains in the cited raw history. Do not omit unresolved work identifiers or essential artifact paths. If a proposal is rejected, previousResponse contains that proposal; repair it using validationError and the complete sources below.
+Keep the current-state notes concise: summarize conclusions and next actions instead of copying long code, file inventories, intermediate readings or episode-by-episode accounts. Detailed supporting material remains in the cited raw history. Never delete, edit or move the "<!-- clawstrum:NAME:start -->" and "<!-- clawstrum:NAME:end -->" comment lines in a section: keep each start and end together unchanged, or leave out that whole block, the harness rebuilds its blocks. Do not omit unresolved work identifiers or essential artifact paths. If a proposal is rejected, previousResponse contains that proposal; repair it using validationError and the complete sources below.
 Aim for roughly 1,500–2,000 words across the three sections, using more only where current work, essential evidence or required identifiers need it. This is an output-length target, not permission to skip source input or lose unresolved work. Consolidate related facts into a few current conclusions; use a supporting citation for each coherent entry rather than repeating the same citation on every sentence. Preserve the references needed to retrieve detail, not the detail itself.
 Keep claim scope and basis attached to conclusions: intended design, executed analysis and deployed output are distinct. claimEvidence gives last-observed source fingerprints, not live verification or proof that the interpretation is true. Changed or unavailable dependencies need lookup or explicit uncertainty. Repetition in assistant notes is not corroboration.
 Retain current applicable decisions, not a chronology: explicit corrections replace old values; tentative suggestions do not override confirmed decisions. Keep a brief effective/observed date and a history record reference to the changed decision. Never copy obsolete values or obsolete rationale into current memory even to label them obsolete; use the prior record ID instead. Old detail stays in raw history. Never invent provenance. Sources may be appended out of chronological order during import; use their stated dates and current memory, not append order alone, to resolve a conflict.
@@ -124,6 +125,26 @@ Prefer knowledge that serves the goal the people in this channel stated. Write e
 4. Keep the rest of the memory complete. Add durable facts the lead did not write down: decisions a person stated, the current setup (model, route, run configuration, job and subagent ids, artifact paths), results, open work and known problems. Fix a line only when the new history clearly shows it is wrong, replaced or finished. Never remove a line only to save space. When a line holds long output, a file inventory or a step-by-step account, keep its conclusion, the numbers and identifiers the lead needs without a lookup, and a reference for the rest, such as a research note id (noteIndex gives each note's historyId) or a history record.
 5. Never invent facts. Every change you make must be supported by a supplied record, and you cite that record with [source:REF]. If the evidence is unclear, keep the line and say what is uncertain.
 Do not remove unresolved work or required identifiers (see requiredWorkReferences) unless a supplied record shows it is finished. Return the same JSON format as above, with all three sections.`;
+/**
+ * A memory model that rewrites a section can keep one marker of a harness block and drop the other
+ * (for example `operational-state:end` kept, its start and body dropped, which stopped the
+ * conversation on the next write). The harness owns those blocks and rebuilds them on the next research write, so
+ * stray markers are removed from the model's text before it is saved, and the repair is logged.
+ */
+function repairModelMarkers(
+  store: Store,
+  sessionId: string | null,
+  text: string,
+  where: string,
+): string {
+  const repaired = repairManagedMarkers(text);
+  if (repaired.repairs.length && sessionId)
+    store.event(sessionId, null, 'managed_block_repaired', {
+      source: where,
+      cases: repaired.repairs.map((r) => `${r.case}:${r.block}`),
+    });
+  return repaired.text;
+}
 function key(sessionId: string | null, review = false) {
   return `${review ? 'memory-review' : 'consolidation'}:${sessionId ?? 'shared'}`;
 }
@@ -814,7 +835,7 @@ export async function consolidateMemory(input: {
           '',
         );
         state.sections['Research state'] =
-          priorResearch +
+          repairModelMarkers(store, sessionId, priorResearch, 'consolidation:commit') +
           (ids.length
             ? `\n\n<!-- clawstrum:active-identifiers:start -->\nActive external identifiers (verify research_status before repeating work): ${ids.join(', ')}\n<!-- clawstrum:active-identifiers:end -->`
             : '');
@@ -1132,7 +1153,12 @@ export async function consolidateMemory(input: {
                 `Consolidation returned invalid chunk coverage or source references: copy chunk ${chunkId} exactly; unknown source IDs ${JSON.stringify(invalidSources.slice(0, 10))}. Use supplied short ref labels or retrieve the missing evidence.`,
               );
             for (const name of Object.keys(result.sections) as Array<keyof typeof result.sections>)
-              result.sections[name] = nestMemoryContent(expandCitations(result.sections[name]));
+              result.sections[name] = repairModelMarkers(
+                store,
+                sessionId,
+                nestMemoryContent(expandCitations(result.sections[name])),
+                `consolidation:${name}`,
+              );
             const rendered = Object.values(result.sections).join('\n');
             resolvedWork = [];
             keptNow = {};
