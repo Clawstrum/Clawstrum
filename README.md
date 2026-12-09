@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/workflow.png" width="600" alt="You, in Discord, and the environment (code, cluster, web) connect through Clawstrum, the outer harness, to Claude Code, Codex or Gemini, the inner harness around the LLM. A green loop marks (self-)improvement and a blue loop working alone.">
+  <img src="docs/images/workflow.png" width="600" alt="You, in Discord, and the environment (code, cluster, web) connect through Clawstrum, the outer harness, to the inner harness: Claude Code through the Claude Agent SDK, Codex through the Codex App Server, and Antigravity CLI (Gemini) through ACP. A green loop marks (self-)improvement and a blue loop working alone.">
 </p>
 
 Clawstrum runs Claude Code, Codex or Gemini as an agent you talk to in Discord, one channel per project. It drives them through their SDKs and the Agent Client Protocol (ACP). It runs on a machine you choose, such as a laptop, a server or a cluster login node, with full shell, file and network access. It messages you when a job ends, keeps each project's memory in plain files, and changes its own instructions and code when you tell it what went wrong.
