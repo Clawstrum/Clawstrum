@@ -64,7 +64,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         agentCapabilities: {
           loadSession: scenario !== 'noload' && scenario !== 'resume',
           sessionCapabilities: scenario === 'resume' ? { resume: {}, load: {} } : {},
-          ...(process.env.FAKE_ACP_APPEND
+          ...(process.env.FAKE_ACP_APPEND || scenario === 'steerwait'
             ? { _meta: { antigravity: { systemPrompt: { append: true } } } }
             : {}),
         },
@@ -206,6 +206,18 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     record({ fsWrite: w.result ?? w.error, fsRead: r.result ?? r.error });
     chunk(sid, 'fs ok');
     return send({ id: m.id, result: { stopReason: 'end_turn' } });
+  }
+  if (scenario === 'steerwait') {
+    // A turn that stays open until the test creates FAKE_ACP_RELEASE: room to queue a message mid-turn.
+    chunk(sid, 'working...');
+    const release = process.env.FAKE_ACP_RELEASE;
+    const timer = setInterval(() => {
+      if (!fs.existsSync(release)) return;
+      clearInterval(timer);
+      chunk(sid, 'done');
+      send({ id: m.id, result: { stopReason: 'end_turn', usage } });
+    }, 20);
+    return;
   }
   if (scenario === 'cancel') {
     chunk(sid, 'working...');

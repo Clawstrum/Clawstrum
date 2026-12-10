@@ -423,56 +423,63 @@ export function buildContext(
   // Standing memory is installed beside native instructions on both new and resumed sessions.
   // Keep it out of the current user message, which native compaction can preserve verbatim.
   prompt = `History archive: ${historyRoot(store, session.id)}. Use history search/list/read; pagination retains complete records. Consolidated through sequence ${consolidationCoverage(store, session.id)}.\n\n${prompt}`;
-  let leadIn = '';
-  if (!resume) {
-    const coverage = consolidationCoverage(store, session.id);
-    const skipped = refusedRanges(store, session.id);
-    const conversation = conversationLeadIn(
-      store,
-      session.id,
-      skipped,
-      timeZone,
-      continuity,
-      historyLimit,
-    );
-    // Person messages and replies belong to part 1; the raw tail then holds only work records.
-    const conversationOn = continuity.messages > 0 && continuity.share > 0;
-    const history = store
-      .all<{
-        id: string;
-        kind: string;
-        content: string;
-        seq: number;
-        created_at: number;
-      }>(
-        `SELECT id,kind,content,seq,created_at FROM history_records WHERE session_id=? AND seq>? AND (bytes>0 OR kind IN ('partial','activity','assistant','interrupted','handoff'))${conversationOn ? " AND kind NOT IN ('user','assistant')" : ''}${skipped.map(() => ' AND seq NOT BETWEEN ? AND ?').join('')} ORDER BY seq DESC LIMIT 100`,
+  /** The recent-conversation lead-in a new native session starts with, built to a character budget. */
+  const configuredHistoryLimit = historyLimit;
+  const buildLeadIn = (limitChars?: number): string => {
+    const historyLimit = limitChars ?? configuredHistoryLimit;
+    let leadIn = '';
+    {
+      const coverage = consolidationCoverage(store, session.id);
+      const skipped = refusedRanges(store, session.id);
+      const conversation = conversationLeadIn(
+        store,
         session.id,
-        coverage,
-        ...skipped.flat(),
-      )
-      .reverse();
-    const transcript = history
-      .map((row) =>
-        JSON.stringify({
-          id: row.id,
-          kind: row.kind,
-          seq: row.seq,
-          at: localStamp(row.created_at, timeZone),
-          content: row.content,
-        }),
-      )
-      .join('\n');
-    // This is explicitly a bounded continuation, never advertised as the full history archive.
-    const workBudget = Math.max(0, historyLimit - conversation.text.length);
-    leadIn =
-      'New native session. Current AGENTS.md memory is in the native instructions. Older/full records remain in the history archive.\n' +
-      (conversation.text
-        ? `Part 1 of 2, recent conversation (the last ${conversation.count} person messages and replies sent, oldest first; includes messages already consolidated into memory):\n${conversation.text}\n`
-        : '') +
-      `Part ${conversation.text ? '2 of 2' : '1 of 1'}, recent work. Recent uncovered records (tool and activity output after the last consolidation; bounded; use history to read the full interval):\n${workBudget >= 200 ? fit('continuation', undefined, transcript, workBudget, 'tail') : '[no room left in the history budget; use history]'}`;
-    const refusedInputs = refusedNote(store, session.id, coverage);
-    if (refusedInputs) leadIn += `\n${refusedInputs}`;
-  }
+        skipped,
+        timeZone,
+        continuity,
+        historyLimit,
+      );
+      // Person messages and replies belong to part 1; the raw tail then holds only work records.
+      const conversationOn = continuity.messages > 0 && continuity.share > 0;
+      const history = store
+        .all<{
+          id: string;
+          kind: string;
+          content: string;
+          seq: number;
+          created_at: number;
+        }>(
+          `SELECT id,kind,content,seq,created_at FROM history_records WHERE session_id=? AND seq>? AND (bytes>0 OR kind IN ('partial','activity','assistant','interrupted','handoff'))${conversationOn ? " AND kind NOT IN ('user','assistant')" : ''}${skipped.map(() => ' AND seq NOT BETWEEN ? AND ?').join('')} ORDER BY seq DESC LIMIT 100`,
+          session.id,
+          coverage,
+          ...skipped.flat(),
+        )
+        .reverse();
+      const transcript = history
+        .map((row) =>
+          JSON.stringify({
+            id: row.id,
+            kind: row.kind,
+            seq: row.seq,
+            at: localStamp(row.created_at, timeZone),
+            content: row.content,
+          }),
+        )
+        .join('\n');
+      // This is explicitly a bounded continuation, never advertised as the full history archive.
+      const workBudget = Math.max(0, historyLimit - conversation.text.length);
+      leadIn =
+        'New native session. Current AGENTS.md memory is in the native instructions. Older/full records remain in the history archive.\n' +
+        (conversation.text
+          ? `Part 1 of 2, recent conversation (the last ${conversation.count} person messages and replies sent, oldest first; includes messages already consolidated into memory):\n${conversation.text}\n`
+          : '') +
+        `Part ${conversation.text ? '2 of 2' : '1 of 1'}, recent work. Recent uncovered records (tool and activity output after the last consolidation; bounded; use history to read the full interval):\n${workBudget >= 200 ? fit('continuation', undefined, transcript, workBudget, 'tail') : '[no room left in the history budget; use history]'}`;
+      const refusedInputs = refusedNote(store, session.id, coverage);
+      if (refusedInputs) leadIn += `\n${refusedInputs}`;
+    }
+    return leadIn;
+  };
+  const leadIn = resume ? '' : buildLeadIn();
   if (research?.enabled) {
     instructions += `\nResearch tools are enabled. Available roles: ${Object.entries(
       research.workers.roles,
@@ -584,6 +591,9 @@ export function buildContext(
     fingerprint,
     prompt,
     resumeId: resume ? session.remote_id! : undefined,
+    /** Lead-in for a native session started in place of a resumed one (agy, when the context
+     * update is too big for a message). Shrinks to the given budget, keeping the newest messages. */
+    freshLeadIn: buildLeadIn,
     contextRefresh: {
       sources,
       snapshot,

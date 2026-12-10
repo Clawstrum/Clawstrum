@@ -13,6 +13,7 @@ import {
 import { archiveRecord, supersedeHistory } from '../history.js';
 import { bounded } from '../context.js';
 import { userDecisionsBlock } from '../user-decisions.js';
+import { repairManagedMarkers } from '../managed-blocks.js';
 
 export const noteSchema = z
   .object({
@@ -123,10 +124,21 @@ export function managedBlock(
   const current = observeMemory(store, sessionId);
   const section = current.sections.find((s) => s.name === 'Research state');
   let body = section ? current.text.slice(section.body, section.end).trim() : '';
+  // A stray marker (an end with no start, a start with no end, a repeated start or block) used to
+  // throw here and stop every turn of the channel. The harness owns these blocks, so repair it.
+  const repaired = repairManagedMarkers(body, { regenerate: name });
+  if (repaired.repairs.length) {
+    body = repaired.text.trim();
+    store.event(sessionId, null, 'managed_block_repaired', {
+      block: name,
+      cases: repaired.repairs.map((r) => `${r.case}:${r.block}`),
+    });
+  }
   const begin = `<!-- clawstrum:${name}:start -->`,
     end = `<!-- clawstrum:${name}:end -->`;
   const a = body.indexOf(begin),
     b = body.indexOf(end);
+  // Only reachable if the repair above missed a case; the text cannot then be rewritten safely.
   if (a < 0 !== b < 0 || (a >= 0 && (b < a || body.indexOf(begin, a + begin.length) >= 0)))
     throw new Error('Ambiguous managed research block; repair AGENTS.md before retrying');
   const block = `${begin}\n${content}\n${end}`;
@@ -156,6 +168,14 @@ export function renderNotes(store: Store, sessionId: string): string {
   const document = observeMemory(store, sessionId);
   const section = document.sections.find((s) => s.name === 'Research state');
   let body = section ? document.text.slice(section.body, section.end).trim() : '';
+  const repaired = repairManagedMarkers(body);
+  if (repaired.repairs.length) {
+    body = repaired.text.trim();
+    store.event(sessionId, null, 'managed_block_repaired', {
+      block: 'note',
+      cases: repaired.repairs.map((r) => `${r.case}:${r.block}`),
+    });
+  }
   const newIds: string[] = [];
   for (const row of rows) {
     const key = `note-rendered:${sessionId}:${row.id}`;

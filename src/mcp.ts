@@ -36,6 +36,7 @@ import type { Run } from './types.js';
 import { addWatch, listWatches, cancelWatch, watchSpecSchema } from './watches.js';
 import { boardInput } from './groups/config.js';
 import { groupBoard, groupHistory } from './groups/store.js';
+import { claimOffer, withWaiting, WAITING_NOTE } from './gemini-steer.js';
 
 const toolText = (value: unknown) => ({
   content: [
@@ -59,6 +60,8 @@ export interface CoreToolContext {
   worker?: Delegation;
   runId?: string;
   deliveryScope: () => string;
+  /** A Gemini lead: the user's waiting messages come with tool results (gemini-steer.ts). */
+  steering?: boolean;
 }
 /** Every tool the lead (worker absent) or a subagent (worker present) gets, besides the research
  * tools in research/tools.ts. Registration itself only reads config/worker, never store or owner;
@@ -66,7 +69,7 @@ export interface CoreToolContext {
  * without opening a session, a run or an MCP server.
  */
 export function registerCoreTools(register: RegisterFn, ctx: CoreToolContext): void {
-  const { store, config, sessionId, session, run, worker, runId, deliveryScope } = ctx;
+  const { store, config, sessionId, session, run, worker, runId, deliveryScope, steering } = ctx;
   const result = (value: unknown) =>
     toolText(readableTimes(value, config.runtime.timezone ?? hostTimeZone()));
   register(
@@ -505,6 +508,20 @@ export function registerCoreTools(register: RegisterFn, ctx: CoreToolContext): v
           ),
         }),
     );
+    if (steering)
+      register(
+        'check_messages',
+        {
+          description:
+            'Return the user messages that arrived while you were working, or say there are none. Any other Clawstrum tool result also carries waiting messages, so this is for long stretches where you only run your own shell or file tools. Call it between them. When messages appear, send a quick acknowledgement with send_message, then take them into account.',
+          inputSchema: {},
+        },
+        async () => {
+          // The same claim every tool result makes; whichever comes first takes the messages.
+          const waiting = claimOffer(store, runId!);
+          return result(waiting ? `${waiting}\n${WAITING_NOTE}` : 'No waiting messages.');
+        },
+      );
     register(
       'dashboard_sync',
       {
@@ -559,6 +576,8 @@ export async function serveMcp(home: string): Promise<void> {
   // The first input id survives retries and provider changes; the attempt id does not.
   const deliveryScope = () => worker?.id ?? store.replyScope(run!.logical_id);
   const server = new McpServer({ name: 'clawstrum', version: '0.1.0' });
+  // Set by the Gemini adapter (src/gemini-acp.ts) for a lead run that takes input mid-turn.
+  const steering = !worker && !!run && !!process.env.CLAWSTRUM_STEER;
   const register: RegisterFn = (name, definition, callback) =>
     server.registerTool(
       name as any,
@@ -571,7 +590,14 @@ export async function serveMcp(home: string): Promise<void> {
           )
         )
           throw new Error('This Clawstrum run is no longer active');
-        return callback(...args);
+        const out = await callback(...args);
+        // Every tool result of a steerable lead carries the user's waiting messages. check_messages
+        // makes the same claim itself, so it is left alone here.
+        if (steering && name !== 'check_messages') {
+          const waiting = claimOffer(store, run!.id);
+          if (waiting) return withWaiting(out, waiting);
+        }
+        return out;
       }) as any,
     );
   registerCoreTools(register, {
@@ -584,6 +610,7 @@ export async function serveMcp(home: string): Promise<void> {
     worker,
     runId,
     deliveryScope,
+    steering,
   });
   if (!worker) registerWorkAloneTools(register, { store, config, sessionId, run: run! });
   registerResearchTools(register, {
