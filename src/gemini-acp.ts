@@ -187,6 +187,8 @@ export const GEMINI_MESSAGE_LIMIT_BYTES = 150_000;
 /** The longest maintenance prompt that leaves room for its instructions under the limit above. */
 export const GEMINI_MAINTENANCE_PROMPT_BYTES = GEMINI_MESSAGE_LIMIT_BYTES - 25_000;
 
+const bytesOf = (text: string) => Buffer.byteLength(text, 'utf8');
+
 function cutBytes(text: string, from: number, to: number): string {
   const bytes = Buffer.from(text, 'utf8');
   // Move both edges inward, off the middle of a multi-byte character, so the piece never grows.
@@ -218,6 +220,161 @@ export function fitMessage(
     file,
     bytes,
   };
+}
+
+/**
+ * The system-prompt slot (`session/new` _meta.antigravity.systemPrompt.append) has no 150,000-byte
+ * cut. Measured on a Google subscription login: the model repeated markers from the start, middle and
+ * end of 200, 300, 450 and 800 KB of filler text and of 330, 600 and 900 KB of real instruction
+ * text (900 KB = 309,000 input tokens). 1,500 KB failed ("maxMessageTokens must be positive, got
+ * 0"). We stay at two thirds of the largest size that worked.
+ */
+export const GEMINI_SYSTEM_PROMPT_LIMIT_BYTES = 600_000;
+
+/** One block of the system prompt. Lower `cut` goes first when the prompt is over the limit; null is never cut. */
+interface PromptSection {
+  text: string;
+  /** What the block is, for the log and the omission note. */
+  label: string;
+  cut: number | null;
+}
+
+// A block starts at a line that names it. Text with no head (the research-tools paragraph, the
+// steering instruction, the memory wrapper) is its own block and is never cut.
+const SECTION_HEAD =
+  /^(?:Instruction source \((.+?); revision |Current memory \((.+?), MEMORY section|Memory reference: (.+?), MEMORY section|Skills available:|Accounts \(managed by Clawstrum|Workspace: |Clawstrum delivery protocol:|Clawstrum loads shared|Research tools are enabled|Complete instructions: |CLAWSTRUM_CURRENT_MEMORY_BEGIN|CLAWSTRUM_CURRENT_MEMORY_END|# Messages that arrive while you work)/;
+
+/**
+ * Split the system prompt into blocks and rank them. Never cut: the channel's and the shared
+ * AGENTS.md instructions and MEMORY, the protocols, the workspace line and the steering text.
+ * Cut first to last: skill list, accounts table, research-notes index, other scopes' MEMORY (the
+ * group board), other instruction files (a group's AGENTS.md, imported notes). With no
+ * `protectedFiles` (a call that has no instruction sources) every file stays.
+ */
+export function splitSystemPrompt(text: string, protectedFiles?: string[]): PromptSection[] {
+  const keep = protectedFiles && new Set(protectedFiles.map((f) => path.resolve(f)));
+  const sections: PromptSection[] = [];
+  let head: RegExpExecArray | null = null;
+  let lines: string[] = [];
+  const flush = () => {
+    if (!lines.length) return;
+    const body = lines.join('\n');
+    lines = [];
+    if (!head) {
+      sections.push({ text: body, label: 'preamble', cut: null });
+      return;
+    }
+    const file = head[1] ?? head[2] ?? head[3];
+    const mine = !keep || (file !== undefined && keep.has(path.resolve(file)));
+    let cut: number | null = null;
+    let label = body.split('\n', 1)[0]!.slice(0, 120);
+    if (head[0].startsWith('Skills available:')) cut = 0;
+    else if (head[0].startsWith('Accounts (managed')) cut = 1;
+    else if (head[2] === 'research-notes-index') cut = 2;
+    else if (head[2] !== undefined || head[3] !== undefined) cut = mine ? null : 3;
+    else if (head[1] !== undefined) cut = mine ? null : 4;
+    if (file) label = `${head[1] !== undefined ? 'instructions' : 'MEMORY'} ${file}`;
+    sections.push({ text: body, label, cut });
+  };
+  for (const line of text.split('\n')) {
+    const match = SECTION_HEAD.exec(line);
+    if (match) {
+      flush();
+      head = match;
+    }
+    lines.push(line);
+  }
+  flush();
+  return sections;
+}
+
+export interface FittedSystemPrompt {
+  text: string;
+  bytes: number;
+  /** Bytes before any cut. */
+  originalBytes: number;
+  /** Whole blocks that were left out, in the order they were cut. */
+  cut: Array<{ label: string; bytes: number }>;
+  /** True when it is still over the limit with nothing cuttable left. The text is then the whole prompt. */
+  tooBig: boolean;
+}
+
+/**
+ * Keep the system prompt whole when it fits. Over the limit, leave out whole low-priority blocks (see
+ * splitSystemPrompt), each replaced by a one-line note, and never the middle of a block.
+ */
+export function fitSystemPrompt(
+  text: string,
+  limit = GEMINI_SYSTEM_PROMPT_LIMIT_BYTES,
+  protectedFiles?: string[],
+): FittedSystemPrompt {
+  const originalBytes = bytesOf(text);
+  if (originalBytes <= limit)
+    return { text, bytes: originalBytes, originalBytes, cut: [], tooBig: false };
+  const sections = splitSystemPrompt(text, protectedFiles);
+  const cut: FittedSystemPrompt['cut'] = [];
+  let total = originalBytes;
+  const order = sections
+    .map((section, index) => ({ section, index }))
+    .filter(({ section }) => section.cut !== null)
+    .sort(
+      (a, b) =>
+        a.section.cut! - b.section.cut! || bytesOf(b.section.text) - bytesOf(a.section.text),
+    );
+  const out = sections.map((section) => section.text);
+  for (const { section, index } of order) {
+    if (total <= limit) break;
+    const size = bytesOf(section.text);
+    const note = `[CLAWSTRUM: ${section.label} (${size} bytes) was left out of this system prompt because it was over ${limit} bytes.]`;
+    if (bytesOf(note) >= size) continue;
+    out[index] = note;
+    total -= size - bytesOf(note);
+    cut.push({ label: section.label, bytes: size });
+  }
+  const fitted = out.join('\n');
+  return {
+    text: fitted,
+    bytes: bytesOf(fitted),
+    originalBytes,
+    cut,
+    tooBig: bytesOf(fitted) > limit,
+  };
+}
+
+/**
+ * Should a resumed session start over instead? Yes when the changed-context update plus the new
+ * input would not fit in one message. The full current text then goes in the system prompt of a
+ * new session, so nothing is cut and no file has to be read to get the rest.
+ */
+export function needsFreshSession(
+  update: string,
+  prompt: string,
+  steeringText = '',
+  limit = GEMINI_MESSAGE_LIMIT_BYTES,
+): boolean {
+  if (!update) return false;
+  return bytesOf(`${steeringText}${update}\n\n${prompt}`) > limit;
+}
+
+/**
+ * The recent-conversation lead-in for a session that replaces a resumed one, sized so lead-in plus
+ * the new input fit in one message. Asks for a smaller lead-in (the builder keeps the newest
+ * messages) until it fits; with no room at all there is none.
+ */
+export function fitLeadIn(
+  build: ((maxChars?: number) => string) | undefined,
+  prompt: string,
+  limit = GEMINI_MESSAGE_LIMIT_BYTES,
+): string {
+  if (!build) return '';
+  let lead = build();
+  for (let i = 0; i < 8; i++) {
+    if (!lead || bytesOf(`${lead}\n\n${prompt}`) <= limit) return lead;
+    const chars = Math.floor(lead.length * 0.6);
+    if (chars < 500) return '';
+    lead = build(chars);
+  }
+  return '';
 }
 
 /** Map a JSON-RPC error from the agent to a failure kind. The CLI uses an HTTP status as the code. */
@@ -865,12 +1022,38 @@ export const geminiAcpProvider = {
       const instructions =
         snapshot && initial ? refresh.currentInstructions(snapshot) : r.instructions;
       const current = steering ? `${instructions}\n\n${GEMINI_STEERING_INSTRUCTION}` : instructions;
-      const system = usesBasePrompt(r) ? `${basePrompt(r)}\n\n${current}` : current;
+      const fullSystem = usesBasePrompt(r) ? `${basePrompt(r)}\n\n${current}` : current;
+      // A resumed session cannot take more than one message of changed instructions and memory,
+      // and agy cuts the middle out of a longer message. When the update would not fit, replace the
+      // session: the full current text goes in the new session's system prompt, and the recent
+      // conversation lead-in carries the conversation over.
+      const steeringNote = steering ? `${GEMINI_STEERING_INSTRUCTION}\n\n` : '';
+      const update = snapshot && refresh.changed(snapshot) ? refresh.update(snapshot) : '';
+      const restart =
+        !!r.sessionId &&
+        (canResume || canLoad) &&
+        canAppend &&
+        needsFreshSession(update, r.prompt, steeringNote);
+      // Files whose instructions and MEMORY a cut must never touch: the shared and the channel ones.
+      const sources = r.contextRefresh?.sources;
+      const protectedFiles = sources
+        ? [sources.home, sources.workspace, sources.parentWorkspace]
+            .filter((dir): dir is string => !!dir)
+            .flatMap((dir) => ['AGENTS.md', 'AGENTS.override.md'].map((n) => path.join(dir, n)))
+        : undefined;
+      const system = canAppend
+        ? fitSystemPrompt(fullSystem, GEMINI_SYSTEM_PROMPT_LIMIT_BYTES, protectedFiles)
+        : undefined;
+      if (system?.tooBig)
+        throw new ProviderFailure(
+          'budget',
+          `The Gemini system prompt is ${system.bytes} bytes after leaving out every low-priority section; the limit is ${GEMINI_SYSTEM_PROMPT_LIMIT_BYTES}. The channel and shared instructions and MEMORY are never cut: make them shorter`,
+        );
       // A new ACP session has no earlier conversation, even when the engine asked to resume one.
       let resumed = false;
       let created: any;
       try {
-        if (r.sessionId && (canResume || canLoad)) {
+        if (r.sessionId && !restart && (canResume || canLoad)) {
           loading = !canResume;
           created = await connection.request(
             canResume ? 'session/resume' : 'session/load',
@@ -886,8 +1069,9 @@ export const geminiAcpProvider = {
             {
               cwd: r.cwd,
               mcpServers,
-              ...(canAppend
-                ? { _meta: { antigravity: { systemPrompt: { append: system } } } }
+              // The instructions travel as system-prompt text, not as the start of the user message.
+              ...(system
+                ? { _meta: { antigravity: { systemPrompt: { append: system.text } } } }
                 : {}),
             },
             120000,
@@ -954,18 +1138,52 @@ export const geminiAcpProvider = {
             }),
           );
       let text = r.prompt;
+      let leadInBytes = 0;
+      let updateBytes = 0;
       if (!resumed) {
-        if (!canAppend) text = `${system}\n\n${r.prompt}`;
+        if (!canAppend) text = `${fullSystem}\n\n${r.prompt}`;
+        // A session that replaces a resumed one has no conversation of its own: give it the recent one.
+        if (restart || r.sessionId) {
+          const leadIn = fitLeadIn(r.freshLeadIn, r.prompt);
+          leadInBytes = bytesOf(leadIn);
+          if (leadIn) text = `${leadIn}\n\n${r.prompt}`;
+        }
         const delivered = snapshot ?? initial;
         if (delivered) refresh.delivered(delivered, sessionId);
       } else if (snapshot && refresh.changed(snapshot)) {
-        const update = contextUpdate(snapshot);
-        if (update) text = `${update}\n\n${r.prompt}`;
+        if (update) {
+          text = `${update}\n\n${r.prompt}`;
+          updateBytes = bytesOf(update);
+        }
         refresh.delivered(snapshot, sessionId);
       }
       // A resumed session keeps the system prompt it was created with, which may predate the
       // steering instruction, so a steerable run states it again in the message.
       if (resumed && steering) text = `${GEMINI_STEERING_INSTRUCTION}\n\n${text}`;
+      // What went where, for audit: system-prompt bytes, message bytes, anything left out.
+      r.onEvent({
+        type: 'diagnostic',
+        detail: {
+          event: 'gemini_context_sent',
+          mode: resumed
+            ? 'resumed'
+            : restart
+              ? 'fresh_session_for_update'
+              : r.sessionId
+                ? 'fresh_session_no_resume'
+                : 'new',
+          system_prompt_bytes: resumed || !system ? 0 : system.bytes,
+          system_prompt_bytes_before_cut: resumed || !system ? 0 : system.originalBytes,
+          system_prompt_limit: GEMINI_SYSTEM_PROMPT_LIMIT_BYTES,
+          sections_cut: resumed || !system ? [] : system.cut,
+          update_in_message_bytes: updateBytes,
+          lead_in_bytes: leadInBytes,
+          input_bytes: bytesOf(r.prompt),
+          message_bytes: bytesOf(text),
+          message_limit: GEMINI_MESSAGE_LIMIT_BYTES,
+          replaced_session: restart ? r.sessionId : undefined,
+        },
+      });
       // agy cuts the middle out of a long message; keep the whole thing in a file instead.
       // A text-only call has no tool to read the spilled file with. Measured 2026-12-05: agy ran
       // its read tool on the file anyway, in 46,000-byte pieces, until the tool budget ended or it

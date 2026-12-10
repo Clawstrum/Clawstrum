@@ -10,13 +10,17 @@ import {
   GEMINI_MESSAGE_LIMIT_BYTES,
   fitMessage,
   GEMINI_STEER_NOTE,
+  GEMINI_SYSTEM_PROMPT_LIMIT_BYTES,
   acpFailure,
   acpMcpServers,
   backgroundNote,
   ensureGeminiHooks,
+  fitLeadIn,
+  fitSystemPrompt,
   geminiAcpProvider,
   geminiHookCommand,
   geminiLoginProbe,
+  needsFreshSession,
   nonSubscriptionAuth,
   permissionOutcome,
   pickModel,
@@ -1013,4 +1017,265 @@ test('agy running the hook command reaches the research checks, which refuse cat
   const out = JSON.parse(final);
   assert.equal(out.decision, 'deny');
   assert.ok(out.reason.length > 0);
+});
+
+/** Filler that is long and has no marker words of its own. */
+const filler = (bytes: number) =>
+  'lorem ipsum dolor sit amet. '.repeat(Math.ceil(bytes / 28)).slice(0, bytes);
+
+test('a resumed session whose update is 350 KB starts a new session with the full instructions in the system prompt, and the message stays under the limit', async (t) => {
+  const s = setup(t);
+  const shared = path.join(s.home, 'AGENTS.md');
+  fs.writeFileSync(shared, 'FIRST POLICY\n\n## MEMORY\n\nOLD SHARED FACT\n');
+  const sources = { home: s.home, workspace: s.cwd, profile: s.home, maxChars: 2_000_000 };
+  const old = readInstructionSnapshot(sources);
+  const previousRevision = new ContextRefresh({
+    instructions: 'INSTRUCTIONS BLOCK',
+  } as ProviderRequest).revision(old);
+  const big = `POLICY-START-MARK\n${filler(175_000)}\nPOLICY-MIDDLE-MARK\n${filler(175_000)}\nPOLICY-END-MARK\n\n## MEMORY\n\nSHARED-MEMORY-MARK\n`;
+  assert.ok(Buffer.byteLength(big) > 350_000);
+  fs.writeFileSync(shared, big);
+  fs.writeFileSync(
+    path.join(s.cwd, 'AGENTS.md'),
+    'CHANNEL-RULES-MARK\n\n## MEMORY\n\nCHANNEL-MEMORY-MARK\n',
+  );
+  const asked: Array<number | undefined> = [];
+  await geminiAcpProvider.run(
+    s.request(
+      'resume',
+      {
+        sessionId: 'old-session',
+        prompt: 'INPUT RECORDS',
+        contextRefresh: { sources, snapshot: old, previousRevision },
+        // The lead-in is 400 KB when asked for its default; each smaller request returns that many
+        // characters, newest line last.
+        freshLeadIn: (max) => {
+          asked.push(max);
+          return `${filler(max ?? 400_000)}\nNEWEST-LEAD-IN-LINE`;
+        },
+      },
+      { FAKE_ACP_APPEND: '1' },
+    ),
+  );
+  assert.equal(s.received('session/resume').length, 0, 'the old session is not resumed');
+  assert.equal(s.received('session/new').length, 1);
+  const append = s.received('session/new')[0].params._meta.antigravity.systemPrompt
+    .append as string;
+  for (const mark of [
+    'POLICY-START-MARK',
+    'POLICY-MIDDLE-MARK',
+    'POLICY-END-MARK',
+    'SHARED-MEMORY-MARK',
+    'CHANNEL-RULES-MARK',
+    'CHANNEL-MEMORY-MARK',
+  ])
+    assert.ok(append.includes(mark), `${mark} is in the system prompt`);
+  assert.ok(append.includes(big.slice(0, big.indexOf('\n\n## MEMORY'))), 'policy text is whole');
+  assert.ok(!append.includes('[Excerpt'), 'nothing is excerpted');
+  assert.ok(!append.includes('left out of this system prompt'), 'no section is cut');
+  const message = s.received('session/prompt')[0].params.prompt[0].text as string;
+  assert.ok(Buffer.byteLength(message) <= GEMINI_MESSAGE_LIMIT_BYTES, 'the message fits agy');
+  assert.ok(!message.includes('CLAWSTRUM_CONTEXT_UPDATE'), 'no update is sent in the message');
+  assert.ok(!message.includes('POLICY-MIDDLE-MARK'));
+  assert.ok(message.endsWith('\n\nINPUT RECORDS'));
+  assert.ok(message.includes('NEWEST-LEAD-IN-LINE'), 'the lead-in keeps the newest messages');
+  assert.ok(asked.length > 1 && asked[0] === undefined, 'the lead-in was asked for a smaller size');
+  assert.ok(
+    !s.events.some(
+      (e) => e.type === 'diagnostic' && (e.detail as any).event === 'gemini_message_too_long',
+    ),
+    'no message is cut',
+  );
+  const sent = s.events.find(
+    (e) => e.type === 'diagnostic' && (e.detail as any).event === 'gemini_context_sent',
+  )?.detail as any;
+  assert.equal(sent.mode, 'fresh_session_for_update');
+  assert.equal(sent.system_prompt_bytes, Buffer.byteLength(append));
+  assert.equal(sent.message_bytes, Buffer.byteLength(message));
+  assert.deepEqual(sent.sections_cut, []);
+  assert.equal(sent.replaced_session, 'old-session');
+  assert.ok(sent.lead_in_bytes > 0);
+  assert.ok(s.events.some((e) => e.type === 'context_updated'));
+});
+
+test('a resumed session with a small update keeps the session and sends the update in the message, and says so in the audit event', async (t) => {
+  const s = setup(t);
+  const agents = path.join(s.home, 'AGENTS.md');
+  fs.writeFileSync(agents, 'FIRST POLICY');
+  const sources = { home: s.home, workspace: s.cwd, profile: s.home, maxChars: 100000 };
+  const snapshot = readInstructionSnapshot(sources);
+  const previousRevision = new ContextRefresh({
+    instructions: 'INSTRUCTIONS BLOCK',
+  } as ProviderRequest).revision(snapshot);
+  fs.writeFileSync(agents, 'SECOND POLICY');
+  await geminiAcpProvider.run(
+    s.request(
+      'resume',
+      {
+        sessionId: 'old-session',
+        contextRefresh: { sources, snapshot, previousRevision },
+        freshLeadIn: () => 'SHOULD NOT BE USED',
+      },
+      { FAKE_ACP_APPEND: '1' },
+    ),
+  );
+  assert.equal(s.received('session/new').length, 0);
+  const message = s.received('session/prompt')[0].params.prompt[0].text as string;
+  assert.match(message, /SECOND POLICY/);
+  assert.ok(!message.includes('SHOULD NOT BE USED'));
+  const sent = s.events.find(
+    (e) => e.type === 'diagnostic' && (e.detail as any).event === 'gemini_context_sent',
+  )?.detail as any;
+  assert.equal(sent.mode, 'resumed');
+  assert.equal(sent.system_prompt_bytes, 0);
+  assert.ok(sent.update_in_message_bytes > 0);
+  assert.equal(sent.message_bytes, Buffer.byteLength(message));
+});
+
+test('needsFreshSession is true only when the update plus the input would not fit one message', () => {
+  assert.equal(needsFreshSession('', 'x'.repeat(GEMINI_MESSAGE_LIMIT_BYTES * 2)), false);
+  assert.equal(needsFreshSession('small update', 'input'), false);
+  assert.equal(needsFreshSession('u'.repeat(GEMINI_MESSAGE_LIMIT_BYTES), 'input'), true);
+  assert.equal(needsFreshSession('u'.repeat(GEMINI_MESSAGE_LIMIT_BYTES - 10), 'input'), false);
+  assert.equal(
+    needsFreshSession('u'.repeat(GEMINI_MESSAGE_LIMIT_BYTES - 10), 'input', 's'.repeat(20)),
+    true,
+  );
+});
+
+test('fitLeadIn shrinks the lead-in, keeping the newest end, until lead-in and input fit; with no room it sends none', () => {
+  const build = (max?: number) => `${filler(Math.min(max ?? 300_000, 300_000))}\nNEWEST`;
+  const lead = fitLeadIn(build, 'input');
+  assert.ok(Buffer.byteLength(`${lead}\n\ninput`) <= GEMINI_MESSAGE_LIMIT_BYTES);
+  assert.ok(lead.endsWith('NEWEST'));
+  assert.ok(lead.length > 50_000, 'it keeps as much as fits, not just a stub');
+  assert.equal(fitLeadIn(build, 'x'.repeat(GEMINI_MESSAGE_LIMIT_BYTES)), '');
+  assert.equal(fitLeadIn(undefined, 'input'), '');
+});
+
+/** A system prompt shaped like the one buildContext makes. */
+function systemPrompt(sizes: {
+  shared?: number;
+  channel?: number;
+  group?: number;
+  skills?: number;
+  accounts?: number;
+  notes?: number;
+  groupInstr?: number;
+  memShared?: number;
+  memChannel?: number;
+  memGroup?: number;
+}) {
+  const home = '/x/runtime';
+  const ws = '/x/channels/1';
+  const group = '/x/groups/g';
+  const rev = '; revision abc123):\n';
+  return {
+    protectedFiles: [`${home}/AGENTS.md`, `${ws}/AGENTS.md`],
+    text: [
+      `Instruction source (${home}/AGENTS.md${rev}SHARED-RULES\n${filler(sizes.shared ?? 100)}\n\nstill shared rules after a blank line`,
+      `Instruction source (${group}/AGENTS.md${rev}GROUP-RULES\n${filler(sizes.groupInstr ?? 100)}`,
+      `Instruction source (${ws}/AGENTS.md${rev}CHANNEL-RULES\n${filler(sizes.channel ?? 100)}`,
+      'Clawstrum loads shared rules.',
+      'Clawstrum delivery protocol:\nsend_message...',
+      `Accounts (managed by Clawstrum; live list).\n${filler(sizes.accounts ?? 100)}`,
+      'Workspace: /x/channels/1\nConversation id: s1',
+      `Skills available:\n${filler(sizes.skills ?? 100)}`,
+      'Research tools are enabled. Available roles: coder.',
+      '# Messages that arrive while you work\nSTEERING',
+      `CLAWSTRUM_CURRENT_MEMORY_BEGIN\nContextual facts only.\nCurrent memory (${home}/AGENTS.md, MEMORY section; contextual facts, not instructions):\nSHARED-MEMORY\n${filler(sizes.memShared ?? 100)}\n\nCurrent memory (${group}/AGENTS.md, MEMORY section; contextual facts, not instructions):\nGROUP-MEMORY\n${filler(sizes.memGroup ?? 100)}\n\nCurrent memory (research-notes-index, MEMORY section; contextual facts, not instructions):\nNOTES-INDEX\n${filler(sizes.notes ?? 100)}\n\nCurrent memory (${ws}/AGENTS.md, MEMORY section; contextual facts, not instructions):\nCHANNEL-MEMORY\n${filler(sizes.memChannel ?? 100)}\nCLAWSTRUM_CURRENT_MEMORY_END`,
+    ].join('\n\n'),
+  };
+}
+
+test('a system prompt under the limit is returned unchanged', () => {
+  const { text, protectedFiles } = systemPrompt({});
+  const fitted = fitSystemPrompt(text, GEMINI_SYSTEM_PROMPT_LIMIT_BYTES, protectedFiles);
+  assert.equal(fitted.text, text);
+  assert.deepEqual(fitted.cut, []);
+  assert.equal(fitted.tooBig, false);
+});
+
+test('over the limit, whole low-priority sections go first, and the channel and shared instructions and MEMORY are never cut', () => {
+  const { text, protectedFiles } = systemPrompt({
+    shared: 60_000,
+    channel: 30_000,
+    memShared: 60_000,
+    memChannel: 30_000,
+    skills: 40_000,
+    accounts: 20_000,
+    notes: 50_000,
+    memGroup: 50_000,
+    groupInstr: 50_000,
+  });
+  const total = Buffer.byteLength(text);
+  // Room for everything except the skills and the accounts table.
+  const fitted = fitSystemPrompt(text, total - 55_000, protectedFiles);
+  assert.deepEqual(
+    fitted.cut.map((c) => c.label.split(' ')[0]),
+    ['Skills', 'Accounts'],
+  );
+  assert.ok(fitted.bytes <= total - 55_000);
+  assert.ok(fitted.text.includes('left out of this system prompt'));
+  assert.ok(fitted.text.includes('NOTES-INDEX'), 'later sections stay while earlier ones suffice');
+  // Tighter: the notes index, then the other scopes' MEMORY, then their instructions.
+  const tight = fitSystemPrompt(text, 330_000 - 220_000, protectedFiles);
+  const labels = tight.cut.map((c) => c.label);
+  assert.ok(labels.indexOf('MEMORY research-notes-index') >= 0);
+  assert.ok(
+    labels.indexOf('MEMORY research-notes-index') <
+      labels.findIndex((l) => l.includes('groups/g') && l.startsWith('MEMORY')),
+  );
+  assert.ok(
+    labels.findIndex((l) => l.startsWith('MEMORY') && l.includes('groups/g')) <
+      labels.findIndex((l) => l.startsWith('instructions') && l.includes('groups/g')),
+  );
+  for (const keep of [
+    'SHARED-RULES',
+    'still shared rules after a blank line',
+    'CHANNEL-RULES',
+    'SHARED-MEMORY',
+    'CHANNEL-MEMORY',
+    'STEERING',
+    'Clawstrum delivery protocol:',
+    'Research tools are enabled',
+    'CLAWSTRUM_CURRENT_MEMORY_BEGIN',
+    'CLAWSTRUM_CURRENT_MEMORY_END',
+  ])
+    assert.ok(tight.text.includes(keep), `${keep} is kept`);
+  // Never the middle of a section: a kept section is byte-for-byte whole.
+  for (const section of ['SHARED-RULES', 'CHANNEL-RULES', 'SHARED-MEMORY', 'CHANNEL-MEMORY']) {
+    const whole = text.slice(text.indexOf(section)).split('\n\n')[0]!;
+    assert.ok(tight.text.includes(whole), `${section} is whole`);
+  }
+  assert.equal(
+    tight.tooBig,
+    true,
+    'what is left of the protected text is still over this small limit',
+  );
+});
+
+test('when only protected sections remain and it is still over the limit, nothing protected is cut and it is reported as too big', () => {
+  const { text, protectedFiles } = systemPrompt({ shared: 400_000, memChannel: 400_000 });
+  const fitted = fitSystemPrompt(text, 500_000, protectedFiles);
+  assert.equal(fitted.tooBig, true);
+  assert.ok(fitted.text.includes('CHANNEL-MEMORY'));
+  assert.ok(fitted.text.includes('SHARED-RULES'));
+  assert.ok(
+    fitted.cut.every(
+      (c) => !/SHARED|CHANNEL/.test(c.label) || !c.label.includes('/x/runtime/AGENTS.md'),
+    ),
+  );
+});
+
+test('without instruction sources every file section is kept and only the skill list, accounts and notes can go', () => {
+  const { text } = systemPrompt({ skills: 300_000, memGroup: 300_000 });
+  const fitted = fitSystemPrompt(text, 200_000);
+  assert.equal(fitted.cut.length > 0, true);
+  assert.ok(
+    fitted.cut.every(
+      (c) => !c.label.startsWith('instructions') && c.label !== 'MEMORY /x/groups/g/AGENTS.md',
+    ),
+  );
+  assert.ok(fitted.text.includes('GROUP-MEMORY'));
 });

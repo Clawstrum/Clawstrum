@@ -124,6 +124,9 @@ export interface ProviderRequest {
   instructions: string;
   /** File-backed context, refreshed without discarding the native conversation. */
   contextRefresh?: import('./instructions.js').InstructionRefresh;
+  /** The recent-conversation lead-in a new native session starts with, within a character budget
+   * (default: the configured history size). For a provider that must replace a resumed session. */
+  freshLeadIn?: (maxChars?: number) => string;
   /** A Clawstrum subagent's own run. Claude delivers its changed context as a user message,
    * because a subagent treats text inside tool output as untrusted. */
   subagent?: boolean;

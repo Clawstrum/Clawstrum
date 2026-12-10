@@ -1851,6 +1851,7 @@ export class Engine {
               prompt: context.prompt,
               instructions: context.instructions,
               contextRefresh: context.contextRefresh,
+              freshLeadIn: context.freshLeadIn,
               cwd: session.workspace,
               sessionId: context.resumeId,
               controller: ctrl,
