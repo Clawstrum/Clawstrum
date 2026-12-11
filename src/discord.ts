@@ -67,8 +67,21 @@ async function describeNoticeSource(
   let label = known && known !== channelId ? `Conversation: #${name(known)}` : 'Conversation';
   try {
     const channel = await client.channels.fetch(channelId);
-    if (channel?.type === ChannelType.DM) label = 'Conversation: direct message';
-    else if (channel?.type === ChannelType.GroupDM) label = 'Conversation: group direct message';
+    if (channel?.type === ChannelType.DM) {
+      // Name the person: several DMs exist, and "direct message" alone does not say which.
+      const dm = channel as {
+        recipient?: { globalName?: string | null; username?: string } | null;
+        recipientId?: string | null;
+      };
+      const who =
+        dm.recipient?.globalName ||
+        dm.recipient?.username ||
+        (known && known !== channelId ? known : '') ||
+        (dm.recipientId ? `user ${dm.recipientId}` : '');
+      label = who
+        ? `Conversation: direct message with ${name(who)}`
+        : 'Conversation: direct message';
+    } else if (channel?.type === ChannelType.GroupDM) label = 'Conversation: group direct message';
     else if (channel && 'name' in channel && channel.name)
       label = `${channel.isThread() ? 'Thread' : 'Channel'}: #${name(channel.name)}`;
   } catch (error) {
