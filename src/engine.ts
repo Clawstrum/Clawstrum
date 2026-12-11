@@ -471,7 +471,8 @@ export class Engine {
           lastActivity: s.lastActivity,
         })),
         events: this.store.all(
-          'SELECT type,content,created_at FROM events WHERE run_id=? ORDER BY seq DESC LIMIT 20',
+          'SELECT type,content,created_at FROM events WHERE session_id=(SELECT session_id FROM runs WHERE id=?) AND run_id=? ORDER BY seq DESC LIMIT 20',
+          state.runId,
           state.runId,
         ),
       };
@@ -2163,7 +2164,8 @@ export class Engine {
             !sent &&
             !this.store.hasOutput(run.logical_id) &&
             !this.store.get(
-              "SELECT 1 FROM events WHERE run_id=? AND type='worker_correction' LIMIT 1",
+              "SELECT 1 FROM events WHERE session_id=? AND run_id=? AND type='worker_correction' LIMIT 1",
+              session.id,
               run.id,
             );
           if (workerCheckSilent)
