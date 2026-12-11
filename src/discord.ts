@@ -93,6 +93,27 @@ async function recoverTogether<T>(items: T[], work: (item: T) => Promise<void>):
   if (failed?.status === 'rejected') throw failed.reason;
 }
 
+/** A recovery network call that did not answer within its limit. */
+export class RecoveryTimeout extends Error {}
+
+/** Bound one Discord REST call made by recovery. The call itself keeps running in discord.js
+ * (it cannot be aborted), but the pass stops waiting for it. On 2026-12-10 the gateway dropped at
+ * 15:16 and the pass that started 15:09:56 still sat in its discovery stage at 15:47, so every
+ * later catch-up waited behind it and a 15:22 message was never recovered.
+ */
+function withRecoveryTimeout<T>(work: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  // The losing call may still reject later; observe it so it is not an unhandled rejection.
+  work.catch(() => {});
+  return Promise.race([
+    work,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new RecoveryTimeout(`${what} timed out after ${ms} ms`)), ms);
+      timer.unref?.();
+    }),
+  ]).finally(() => clearTimeout(timer));
+}
+
 /** Centralize maintenance output without moving its source workspace or internal task.
  * Several source sessions can investigate one issue; its operator notice is delivered once.
  * Persist both destination and chunk receipts so retries never fall back into a research channel.
@@ -667,6 +688,8 @@ export interface DiscordOptions {
    * instances reject bot/webhook messages by default. Owner/channel checks still apply.
    */
   testWebhook?: { id: string; channelId: string; guildId: string };
+  /** Time limit for each Discord REST call made by message recovery and discovery. Default 30 s. */
+  recoveryCallTimeoutMs?: number;
 }
 export class Discord {
   readonly client = new Client({
@@ -687,8 +710,17 @@ export class Discord {
   private connected = false;
   private closing = false;
   private closePromise: Promise<void> | undefined;
-  private recovering: Promise<void> | undefined;
+  /** Newest message-recovery pass (known conversations). Discovery never gates it. */
+  private messagePass: Promise<void> | undefined;
+  /** A newer pass makes older passes stop picking up further conversations. */
+  private messageGeneration = 0;
+  private discovering: Promise<void> | undefined;
   private lastRecovery = 0;
+  private lastDiscovery = 0;
+  /** Every recovery pass still running, so close() waits for all of them. */
+  private readonly recoveryPasses = new Set<Promise<void>>();
+  /** Per conversation: the recovery in flight. Two passes never read or move one cursor at once. */
+  private readonly channelRecovery = new Map<string, Promise<void>>();
   private readonly pending = new Set<Promise<void>>();
   /** Per channel session: a voice note still being transcribed. */
   private readonly lanes = new Map<string, Promise<Attachment[]>>();
@@ -727,8 +759,13 @@ export class Discord {
         (a) => a.name === attachment.name && a.size === attachment.size,
       )?.url;
     };
+    // After a reconnect, start a fresh message pass now, even if an older one is still waiting on
+    // calls made while the connection was down. Discovery stays single-flight and starts after it.
     const recover = () => {
-      if (this.connected) void this.backfill().catch((e) => this.report(e));
+      if (!this.connected) return;
+      const messages = this.recoverMessages(true);
+      void messages.catch((e) => this.report(e));
+      void this.discoveryAfter(messages).catch((e) => this.report(e));
     };
     this.client.on(Events.ShardReady, recover);
     this.client.on(Events.ShardResume, recover);
@@ -1132,51 +1169,149 @@ export class Discord {
       .addStringOption((o) =>
         o.setName('model').setDescription('Model for switch, or "default" for the account\'s own'),
       );
-    if (this.options.registerCommands === false) {
-      this.connected = true;
-      await this.backfill();
-      return;
+    if (this.options.registerCommands !== false) {
+      if (this.config.discord.guildId)
+        await this.client.application!.commands.create(
+          command.toJSON(),
+          this.config.discord.guildId,
+        );
+      else await this.client.application!.commands.create(command.toJSON());
     }
-    if (this.config.discord.guildId)
-      await this.client.application!.commands.create(command.toJSON(), this.config.discord.guildId);
-    else await this.client.application!.commands.create(command.toJSON());
     this.connected = true;
-    await this.backfill();
+    // Startup waits for missed messages only; thread discovery is housekeeping and follows them.
+    await this.backfill(false);
   }
-  backfill(): Promise<void> {
+  /** Recover missed messages, then run discovery. Resolves when both passes have ended, or, with
+   * waitForDiscovery false, when the message pass has ended (discovery then runs on its own). */
+  backfill(waitForDiscovery = true): Promise<void> {
     if (this.closing) return Promise.resolve();
-    if (this.recovering) return this.recovering;
+    const messages = this.recoverMessages();
+    const discovery = this.discoveryAfter(messages);
+    if (!waitForDiscovery) {
+      void discovery.catch((e) => this.report(e));
+      return messages;
+    }
+    return Promise.all([messages, discovery]).then(() => undefined);
+  }
+  /** Discovery starts once this message pass has ended (each of its calls is time-limited), so
+   * known conversations are read first. Message passes never wait for discovery. */
+  private discoveryAfter(messages: Promise<void>): Promise<void> {
+    const start = () => this.recoverDiscovery();
+    return messages.then(start, start);
+  }
+  private get callTimeoutMs(): number {
+    return this.options.recoveryCallTimeoutMs ?? 30000;
+  }
+  private bounded<T>(work: Promise<T>, what: string): Promise<T> {
+    return withRecoveryTimeout(work, this.callTimeoutMs, what);
+  }
+  private trackPass(pass: Promise<void>): Promise<void> {
+    this.recoveryPasses.add(pass);
+    void pass.then(
+      () => this.recoveryPasses.delete(pass),
+      () => this.recoveryPasses.delete(pass),
+    );
+    return pass;
+  }
+  /** Message recovery for every known conversation. Single-flight, except `fresh`: a reconnect
+   * starts a new pass at once and the older pass stops taking further conversations. */
+  recoverMessages(fresh = false): Promise<void> {
+    if (this.closing) return Promise.resolve();
+    if (this.messagePass && !fresh) return this.messagePass;
+    const generation = ++this.messageGeneration;
     this.lastRecovery = Date.now();
-    this.recovering = this.recoverHistory().finally(() => {
-      this.recovering = undefined;
-    });
-    return this.recovering;
+    const pass = this.trackPass(
+      this.runMessagePass(generation).finally(() => {
+        if (this.messagePass === pass) this.messagePass = undefined;
+      }),
+    );
+    this.messagePass = pass;
+    return pass;
+  }
+  /** Thread, channel and DM discovery. Single-flight, and never awaited by message recovery. */
+  recoverDiscovery(): Promise<void> {
+    if (this.closing) return Promise.resolve();
+    if (this.discovering) return this.discovering;
+    this.lastDiscovery = Date.now();
+    const pass = this.trackPass(
+      this.runDiscovery().finally(() => {
+        if (this.discovering === pass) this.discovering = undefined;
+      }),
+    );
+    this.discovering = pass;
+    return pass;
   }
   private recoverySessions() {
     return this.store.all<{ id: string; channel_id: string; created_at: number }>(
       `SELECT id,channel_id,created_at FROM sessions UNION SELECT s.id,r.thread_id,min(i.created_at) FROM group_review_routes r JOIN sessions s ON s.channel_id=r.channel_id JOIN group_issues i ON i.id=r.issue_id WHERE r.thread_id IS NOT NULL AND r.thread_id<>r.channel_id GROUP BY r.thread_id`,
     );
   }
-  private async recoverHistory(): Promise<void> {
+  /** Writes `{stage, startedAt, updatedAt, stages: {name: {startedAt, endedAt}}, ...}` so a stage
+   * that never ends is visible (endedAt missing while updatedAt grows old). */
+  private recoveryLog(key: string, extra: Record<string, unknown>) {
     const startedAt = Date.now();
-    const known = this.recoverySessions();
-    const phase = (stage: string, conversations: number) =>
+    const stages: Record<string, { startedAt: number; endedAt?: number; count?: number }> = {};
+    const timedOut: string[] = [];
+    let stage = 'starting';
+    const write = () =>
       this.store.exec(
         'INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-        'discord-recovery',
-        JSON.stringify({ stage, conversations, startedAt, updatedAt: Date.now() }),
+        key,
+        JSON.stringify({
+          stage,
+          ...extra,
+          startedAt,
+          updatedAt: Date.now(),
+          stages,
+          timedOut: timedOut.slice(0, 50),
+          timedOutCount: timedOut.length,
+        }),
       );
-    // Drain known conversations first. Thread discovery is housekeeping, not an ingress gate.
-    phase('messages', known.length);
-    await recoverTogether(known, (session) => this.recoverChannel(session));
+    return {
+      begin(name: string, count: number) {
+        stage = name;
+        stages[name] = { startedAt: Date.now(), count };
+        Object.assign(extra, { conversations: count });
+        write();
+      },
+      end(name: string) {
+        stages[name]!.endedAt = Date.now();
+        write();
+      },
+      timeout(id: string, error: unknown) {
+        if (error instanceof RecoveryTimeout) timedOut.push(id);
+      },
+      finish(conversations: number) {
+        stage = 'completed';
+        Object.assign(extra, { conversations });
+        write();
+      },
+    };
+  }
+  private async runMessagePass(generation: number): Promise<void> {
+    const known = this.recoverySessions();
+    const log = this.recoveryLog('discord-recovery', { generation });
+    log.begin('messages', known.length);
+    await recoverTogether(known, async (session) => {
+      // A newer pass (after a reconnect) covers the rest; do not queue behind it.
+      if (generation !== this.messageGeneration) return;
+      const error = await this.recoverChannel(session);
+      if (error) log.timeout(session.channel_id, error);
+    });
+    log.end('messages');
     if (this.closing) return;
-    phase('discovery', this.config.discord.channelIds.length);
+    log.finish(known.length);
+  }
+  private async runDiscovery(): Promise<void> {
+    const known = this.recoverySessions();
+    const log = this.recoveryLog('discovery-recovery', {});
+    log.begin('discovery', this.config.discord.channelIds.length);
     // Include configured channels and their discoverable active/recent archived threads,
     // even when a conversation has never received a live gateway event.
     await recoverTogether(this.config.discord.channelIds, async (id) => {
       if (this.closing) return;
       try {
-        const channel = await this.client.channels.fetch(id);
+        const channel = await this.bounded(this.client.channels.fetch(id), `channels.fetch ${id}`);
         if (!channel) return;
         if (channel.isTextBased())
           recordGroupChannel(
@@ -1186,7 +1321,10 @@ export class Discord {
             channel.isThread?.() ? channel.parentId : null,
           );
         if ('threads' in channel) {
-          const active = await channel.threads.fetchActive();
+          const active = await this.bounded(
+            channel.threads.fetchActive(),
+            `threads.fetchActive ${id}`,
+          );
           for (const thread of active.threads.values())
             if (!groupReviewThread(this.store, thread.id))
               recordGroupChannel(
@@ -1195,7 +1333,10 @@ export class Discord {
                 thread.name,
                 thread.parentId,
               );
-          const archived = await channel.threads.fetchArchived({ limit: 100 });
+          const archived = await this.bounded(
+            channel.threads.fetchArchived({ limit: 100 }),
+            `threads.fetchArchived ${id}`,
+          );
           for (const thread of archived.threads.values())
             if (!groupReviewThread(this.store, thread.id))
               recordGroupChannel(
@@ -1206,29 +1347,62 @@ export class Discord {
               );
         }
       } catch (error) {
+        log.timeout(id, error);
         this.report(error);
       }
     });
-    if (this.config.discord.allowDMs)
+    log.end('discovery');
+    if (this.config.discord.allowDMs) {
+      log.begin('dms', this.config.discord.ownerIds.length);
       await recoverTogether(this.config.discord.ownerIds, async (owner) => {
+        if (this.closing) return;
         try {
-          this.store.ensureSession((await this.client.users.createDM(owner)).id);
+          this.store.ensureSession(
+            (await this.bounded(this.client.users.createDM(owner), `createDM ${owner}`)).id,
+          );
         } catch (error) {
+          log.timeout(owner, error);
           this.report(error);
         }
       });
+      log.end('dms');
+    }
     if (this.closing) return;
     const seen = new Set(known.map((session) => session.channel_id));
     const fresh = this.recoverySessions().filter((session) => !seen.has(session.channel_id));
-    phase('new-messages', fresh.length);
-    await recoverTogether(fresh, (session) => this.recoverChannel(session));
-    phase('completed', known.length + fresh.length);
+    log.begin('new-messages', fresh.length);
+    await recoverTogether(fresh, async (session) => {
+      const error = await this.recoverChannel(session);
+      if (error) log.timeout(session.channel_id, error);
+    });
+    log.end('new-messages');
+    log.finish(known.length + fresh.length);
   }
-  private async recoverChannel(session: {
+  /** Recover one conversation. Calls for the same conversation run one after another, so a
+   * cursor is never read or moved by two passes at once. Returns the error that stopped it. */
+  private recoverChannel(session: {
     id: string;
     channel_id: string;
     created_at: number;
-  }): Promise<void> {
+  }): Promise<unknown> {
+    const previous = this.channelRecovery.get(session.channel_id);
+    let failure: unknown;
+    const run = (previous ?? Promise.resolve())
+      .then(async () => {
+        failure = await this.recoverChannelNow(session);
+      })
+      .finally(() => {
+        if (this.channelRecovery.get(session.channel_id) === run)
+          this.channelRecovery.delete(session.channel_id);
+      });
+    this.channelRecovery.set(session.channel_id, run);
+    return run.then(() => failure);
+  }
+  private async recoverChannelNow(session: {
+    id: string;
+    channel_id: string;
+    created_at: number;
+  }): Promise<unknown> {
     if (this.closing) return;
     // Pin a newly registered conversation to its own lookback, even if no messages exist yet.
     // Existing cursors survive arbitrarily long downtime; a new channel never inherits an old global cutoff.
@@ -1251,14 +1425,21 @@ export class Discord {
       session.channel_id,
     )!.message_id;
     try {
-      const channel = await this.client.channels.fetch(session.channel_id);
+      const channel = await this.bounded(
+        this.client.channels.fetch(session.channel_id),
+        `channels.fetch ${session.channel_id}`,
+      );
       if (!channel?.isTextBased() || !('messages' in channel)) return;
       const newer: Message[] = [];
       let before: string | undefined;
       let reached = false;
       for (let page = 0; page < 10; page++) {
         if (this.closing) return;
-        const batch = await channel.messages.fetch({ limit: 100, ...(before ? { before } : {}) });
+        // A timeout here skips this conversation for this pass; its cursor stays where it was.
+        const batch = await this.bounded(
+          channel.messages.fetch({ limit: 100, ...(before ? { before } : {}) }),
+          `messages.fetch ${session.channel_id}`,
+        );
         if (!batch.size) {
           reached = true;
           break;
@@ -1294,6 +1475,7 @@ export class Discord {
         );
     } catch (error) {
       this.report(error);
+      return error;
     }
   }
   tick(): Promise<void> {
@@ -1301,8 +1483,10 @@ export class Discord {
     return this.track(this.doTick());
   }
   private async doTick(): Promise<void> {
-    if (this.connected && !this.recovering && Date.now() - this.lastRecovery > 60000)
-      void this.backfill().catch((e) => this.report(e));
+    if (this.connected && !this.messagePass && Date.now() - this.lastRecovery > 60000)
+      void this.recoverMessages().catch((e) => this.report(e));
+    if (this.connected && !this.discovering && Date.now() - this.lastDiscovery > 60000)
+      void this.recoverDiscovery().catch((e) => this.report(e));
     await this.delivery.tick();
     if (this.typingBusy || Date.now() - this.lastTyping < 8000) return;
     this.typingBusy = true;
@@ -1327,7 +1511,7 @@ export class Discord {
     this.closePromise = Promise.allSettled([
       Promise.resolve().then(() => this.client.destroy()),
       ...this.pending,
-      ...(this.recovering ? [this.recovering] : []),
+      ...this.recoveryPasses,
     ]).then((results) => {
       const errors = results.filter((r) => r.status === 'rejected').map((r) => r.reason);
       if (errors.length) throw new AggregateError(errors, 'Discord cleanup failed');
