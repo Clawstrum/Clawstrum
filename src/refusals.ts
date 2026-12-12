@@ -1,4 +1,5 @@
 import type { Store } from './store.js';
+import { inboundAfter } from './lookups.js';
 
 /** A provider safety refusal of the request content, not a transport or account failure. */
 export function isSafetyRefusal(message: string): boolean {
@@ -51,18 +52,11 @@ export function refusedRanges(store: Store, sessionId: string): [number, number]
     // The first inbound record not in `refused` is among the first refused.size+1 inbound records
     // after r.start. A fixed LIMIT 200 made SQLite read every history record of the conversation
     // until it had found 200 inbound ones: up to 39 s per call on a large
-    // NFS-hosted store.
-    const next = store
-      .all<{
-        id: string;
-        seq: number;
-      }>(
-        "SELECT id,seq FROM history_records WHERE session_id=? AND seq>? AND id LIKE 'inbound:%' ORDER BY seq LIMIT ?",
-        sessionId,
-        r.start,
-        refused.size + 1,
-      )
-      .find((row) => !refused.has(row.id));
+    // NFS-hosted store. inboundAfter reads only inbound records once the
+    // history_inbound lookup table is complete (src/lookups.ts); the rows are the same.
+    const next = inboundAfter(store, sessionId, r.start, refused.size + 1).find(
+      (row) => !refused.has(row.id),
+    );
     return [r.start, next ? next.seq - 1 : Number.MAX_SAFE_INTEGER];
   });
 }

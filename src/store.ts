@@ -8,6 +8,7 @@ import { archiveRecord } from './history.js';
 import { ensureMemory } from './memory.js';
 import { GROUP_SCHEMA } from './groups/schema.js';
 import type { Inbound, NoticeThread, Outbound, Run, Session } from './types.js';
+import { installLookups, LOOKUP_OBJECTS } from './lookups.js';
 
 const CURRENT_SCHEMA_VERSION = 6;
 /**
@@ -31,6 +32,7 @@ export const ADDITIVE_OBJECTS = [
   'watch_status_insert',
   'watch_status_update',
   'watch_status_delete',
+  ...LOOKUP_OBJECTS,
 ];
 
 function payloadHash(content: string, file?: string | null): string {
@@ -285,6 +287,10 @@ export class Store {
             active INTEGER NOT NULL DEFAULT 0, since INTEGER, ask TEXT, report TEXT, off_at INTEGER,
             off_reason TEXT, updated_at INTEGER NOT NULL);
         `);
+          // Lookup tables for the inbound-history search and the newest events of a run (see
+          // src/lookups.ts). Tables and triggers only, no table scan, so this is quick on the live
+          // store. Additive, no version bump.
+          installLookups(this, present);
           // Watches stay stored as JSON in metadata ('watch:<id>'), all of them, as before. This
           // table mirrors only each watch's id, conversation and status, so routine checks can find
           // the few active watches without reading the ~1,100 ended ones (on one large
