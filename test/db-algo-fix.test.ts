@@ -9,6 +9,9 @@ import path from 'node:path';
 import { Store } from '../src/store.js';
 import { listActiveWatches, listWatches, type Watch } from '../src/watches.js';
 import { archiveRecord } from '../src/history.js';
+import { saveConfig } from '../src/config.js';
+import { main } from '../src/cli-main.js';
+import { fixture } from './helpers.js';
 import {
   backfillLookups,
   inboundAfter,
@@ -409,4 +412,49 @@ test('history_chars holds SQLite length(content) for every record, and SELECT * 
   } finally {
     store.close();
   }
+});
+
+test('clawstrum maintenance backfill-lookups completes every lookup table and is resumable', async (t) => {
+  const f = fixture(t);
+  saveConfig(f.home, f.config);
+  const saved = process.env.CLAWSTRUM_HOME;
+  process.env.CLAWSTRUM_HOME = f.home;
+  t.after(() => {
+    if (saved === undefined) delete process.env.CLAWSTRUM_HOME;
+    else process.env.CLAWSTRUM_HOME = saved;
+  });
+  const session = f.store.ensureSession('555010');
+  dropLookups(f.store);
+  for (let i = 0; i < 5; i++)
+    archiveRecord(f.store, {
+      id: `inbound:${i}`,
+      sessionId: session.id,
+      kind: 'user',
+      content: 'x'.repeat(i),
+      counted: true,
+    });
+  // The command opens its own Store, which recreates the tables and starts a new backfill.
+  const { log } = console;
+  const out: string[] = [];
+  console.log = (...a: unknown[]) => void out.push(a.map(String).join(' '));
+  try {
+    await main(['maintenance', 'backfill-lookups', '--pause-ms', '0', '--max-batches', '0']);
+    await main(['maintenance', 'backfill-lookups', '--pause-ms', '0']);
+  } finally {
+    console.log = log;
+  }
+  // --max-batches 0 only reports: the tables with rows to fill are not complete yet.
+  const first = JSON.parse(out[0]!);
+  for (const table of ['history_inbound', 'history_chars'])
+    assert.equal(first[table].complete, false, table);
+  const done = JSON.parse(out[1]!);
+  for (const table of LOOKUP_TABLES) {
+    assert.equal(done[table].complete, true, table);
+    assert.ok(lookupReady(f.store, table), table);
+  }
+  assert.equal(done.history_inbound.inserted, 5);
+  await assert.rejects(
+    main(['maintenance', 'backfill-lookups', '--max-batches', 'x']),
+    /--max-batches needs a whole number/,
+  );
 });

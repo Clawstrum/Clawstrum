@@ -1,4 +1,5 @@
 import { maintenanceBudget } from './maintenance-budget.js';
+import { backfillLookups } from './lookups.js';
 import { noteClaim } from './research/claims.js';
 import { researchTool, type ResearchTool } from './research/tools.js';
 import fs from 'node:fs';
@@ -108,7 +109,7 @@ clawstrum doctor [--notify]
 clawstrum research enable [--email CONTACT] [--slurm]
 clawstrum research paper|citation|note|delegate|steer|cluster|status SESSION --input JSON_FILE
 clawstrum start
-clawstrum maintenance status
+clawstrum maintenance status | backfill-lookups [--pause-ms N] [--max-batches N]
 clawstrum account list | import [--move-tokens] [--force] | add ID codex|claude|gemini [--owner O --label L --model M --priority N --token-env VAR]
     | edit ID --FIELD VALUE | remove ID | set-token ID [--clear] (token read from stdin) | login ID [--device|--force]
     | test ID [--model M] | reset ID
@@ -1031,8 +1032,35 @@ export async function main(args = process.argv.slice(2)): Promise<void> {
         throw new Error(
           'account list | import [--move-tokens] [--force] | add ID PROVIDER [--owner O --label L --model M --priority N --token-env VAR] | edit ID --FIELD VALUE | remove ID | set-token ID [--clear] (token on stdin) | login ID [--device|--force] | test ID [--model M] | usage [ID] [--format json|text] [--record] | reset ID',
         );
+    } else if (command === 'maintenance' && sub === 'backfill-lookups') {
+      // One-time and resumable: fill the lookup tables (src/lookups.ts) for rows written before
+      // their triggers existed. Each batch is its own short write transaction, so the daemon can
+      // keep running; readers give the same answers before, during and after, only faster after.
+      const options = flags(rest);
+      const number = (name: string) => {
+        if (options[name] === undefined) return undefined;
+        const value = Number(options[name]);
+        if (!Number.isInteger(value) || value < 0)
+          throw new Error(`--${name} needs a whole number of 0 or more`);
+        return value;
+      };
+      const started = Date.now();
+      let last = 0;
+      const result = backfillLookups(store, {
+        pauseMs: number('pause-ms') ?? 50,
+        maxBatches: number('max-batches'),
+        log: (line) => {
+          if (Date.now() - last < 10000) return;
+          last = Date.now();
+          console.error(line);
+        },
+      });
+      console.log(
+        JSON.stringify({ ...result, seconds: Math.round((Date.now() - started) / 1000) }, null, 2),
+      );
     } else if (command === 'maintenance') {
-      if (sub && sub !== 'status') throw new Error('maintenance status');
+      if (sub && sub !== 'status')
+        throw new Error('maintenance status | backfill-lookups [--pause-ms N] [--max-batches N]');
       console.log(
         JSON.stringify(
           {
