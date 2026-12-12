@@ -121,6 +121,39 @@ export function listWatches(store: Store, sessionId?: string): Watch[] {
     .map((key) => fresh.get(key) ?? ended.get(key))
     .filter((row): row is Watch => !!row && (!sessionId || row.sessionId === sessionId));
 }
+/**
+ * The active watches, exactly `listWatches(store, sessionId).filter((w) => w.status === 'active')`
+ * in the same order (by key), read without touching ended watches. The ids come from the
+ * watch_status table, which SQL triggers keep in step with every 'watch:' metadata write (see
+ * Store); each value is still read from metadata and its status checked again, so the metadata
+ * JSON stays the only source of truth. Routine checks (status wakes, polling, health, work-alone)
+ * use this; the `watch list` tool still uses listWatches and returns every watch.
+ */
+export function listActiveWatches(store: Store, sessionId?: string): Watch[] {
+  const ids = (
+    sessionId
+      ? store.all<{ id: string }>(
+          "SELECT id FROM watch_status WHERE status='active' AND session_id=? ORDER BY id",
+          sessionId,
+        )
+      : store.all<{ id: string }>("SELECT id FROM watch_status WHERE status='active' ORDER BY id")
+  ).map((row) => prefix + row.id);
+  const found = new Map<string, Watch>();
+  for (let i = 0; i < ids.length; i += 500) {
+    const chunk = ids.slice(i, i + 500);
+    for (const row of store.all<{ key: string; value: string }>(
+      `SELECT key,value FROM metadata WHERE key IN (${chunk.map(() => '?').join(',')})`,
+      ...chunk,
+    ))
+      found.set(row.key, JSON.parse(row.value) as Watch);
+  }
+  return ids
+    .map((key) => found.get(key))
+    .filter(
+      (row): row is Watch =>
+        !!row && row.status === 'active' && (!sessionId || row.sessionId === sessionId),
+    );
+}
 export function addWatch(
   store: Store,
   sessionId: string,
@@ -288,9 +321,8 @@ export class WatchMonitor {
     if (now - this.lastStatusScan < 60000) return;
     this.lastStatusScan = now;
     const waiting = new Map<string, Watch[]>();
-    for (const watch of listWatches(this.store))
-      if (watch.status === 'active')
-        waiting.set(watch.sessionId, [...(waiting.get(watch.sessionId) ?? []), watch]);
+    for (const watch of listActiveWatches(this.store))
+      waiting.set(watch.sessionId, [...(waiting.get(watch.sessionId) ?? []), watch]);
     for (const [sessionId, watches] of waiting) {
       if (this.skipStatus(sessionId)) continue;
       watches.sort((a, b) => a.createdAt - b.createdAt || a.key.localeCompare(b.key));
@@ -330,10 +362,8 @@ export class WatchMonitor {
   async poll(now = Date.now()): Promise<void> {
     if (this.stopped) return;
     this.statusWakes(now);
-    const due = listWatches(this.store)
-      .filter(
-        (watch) => watch.status === 'active' && Math.min(watch.nextCheck, watch.deadline) <= now,
-      )
+    const due = listActiveWatches(this.store)
+      .filter((watch) => Math.min(watch.nextCheck, watch.deadline) <= now)
       .sort((a, b) => Math.min(a.nextCheck, a.deadline) - Math.min(b.nextCheck, b.deadline))
       .slice(0, 4);
     await Promise.all(

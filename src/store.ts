@@ -26,6 +26,11 @@ export const ADDITIVE_OBJECTS = [
   'worker_files',
   'worker_files_path',
   'work_alone',
+  'watch_status',
+  'watch_status_active',
+  'watch_status_insert',
+  'watch_status_update',
+  'watch_status_delete',
 ];
 
 function payloadHash(content: string, file?: string | null): string {
@@ -279,6 +284,50 @@ export class Store {
           CREATE TABLE IF NOT EXISTS work_alone (session_id TEXT PRIMARY KEY REFERENCES sessions(id),
             active INTEGER NOT NULL DEFAULT 0, since INTEGER, ask TEXT, report TEXT, off_at INTEGER,
             off_reason TEXT, updated_at INTEGER NOT NULL);
+        `);
+          // Watches stay stored as JSON in metadata ('watch:<id>'), all of them, as before. This
+          // table mirrors only each watch's id, conversation and status, so routine checks can find
+          // the few active watches without reading the ~1,100 ended ones (on one large
+          // deployment the watch scan was the largest repeated cost). SQL triggers keep it in step
+          // with every metadata write, whoever makes it, including an older daemon after a
+          // rollback; the upsert below re-syncs it every time this migration block runs. Rows are
+          // updated, never deleted. Additive, no version bump.
+          this.db.exec(`
+          CREATE TABLE IF NOT EXISTS watch_status (id TEXT PRIMARY KEY, session_id TEXT, status TEXT)
+            WITHOUT ROWID;
+          CREATE INDEX IF NOT EXISTS watch_status_active ON watch_status(session_id,id)
+            WHERE status='active';
+          CREATE TRIGGER IF NOT EXISTS watch_status_insert AFTER INSERT ON metadata
+            WHEN new.key>='watch:' AND new.key<'watch;'
+          BEGIN
+            INSERT INTO watch_status(id,session_id,status) VALUES(substr(new.key,7),
+              CASE WHEN json_valid(new.value) THEN json_extract(new.value,'$.sessionId') END,
+              CASE WHEN json_valid(new.value) THEN json_extract(new.value,'$.status') END)
+            ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, status=excluded.status;
+          END;
+          CREATE TRIGGER IF NOT EXISTS watch_status_update AFTER UPDATE ON metadata
+            WHEN (new.key>='watch:' AND new.key<'watch;') OR (old.key>='watch:' AND old.key<'watch;')
+          BEGIN
+            UPDATE watch_status SET status=NULL
+              WHERE old.key<>new.key AND old.key>='watch:' AND old.key<'watch;' AND id=substr(old.key,7);
+            INSERT INTO watch_status(id,session_id,status)
+              SELECT substr(new.key,7),
+                CASE WHEN json_valid(new.value) THEN json_extract(new.value,'$.sessionId') END,
+                CASE WHEN json_valid(new.value) THEN json_extract(new.value,'$.status') END
+              WHERE new.key>='watch:' AND new.key<'watch;'
+            ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, status=excluded.status;
+          END;
+          CREATE TRIGGER IF NOT EXISTS watch_status_delete AFTER DELETE ON metadata
+            WHEN old.key>='watch:' AND old.key<'watch;'
+          BEGIN
+            UPDATE watch_status SET status=NULL WHERE id=substr(old.key,7);
+          END;
+          INSERT INTO watch_status(id,session_id,status)
+            SELECT substr(key,7),
+              CASE WHEN json_valid(value) THEN json_extract(value,'$.sessionId') END,
+              CASE WHEN json_valid(value) THEN json_extract(value,'$.status') END
+            FROM metadata WHERE key>='watch:' AND key<'watch;'
+          ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, status=excluded.status;
         `);
           if (!lockedVersions.length || lockedVersions[0]!.version < 6)
             this.db.exec(`
