@@ -397,7 +397,14 @@ function skipToTail(
     before = Number.MAX_SAFE_INTEGER;
   for (;;) {
     const rows = store.all<{ seq: number; n: number }>(
-      `SELECT seq, length(content) n FROM history_records WHERE session_id IS ? AND group_id IS NULL
+      // The stored count equals length(content) (history_chars, src/lookups.ts); a record written
+      // before the count was kept falls back to measuring its text, as before. On the real store
+      // SQLite picked history_group(group_id,seq) here and read the table row of every history
+      // record of every conversation to test session and kind; history_maintenance holds all the
+      // columns tested, so only this conversation's index entries are read (same rows).
+      `SELECT seq, COALESCE((SELECT chars FROM history_chars WHERE record_seq=history_records.seq),
+        length(content)) n FROM history_records INDEXED BY history_maintenance
+      WHERE session_id IS ? AND group_id IS NULL
       AND seq>=? AND seq<=? AND seq<? AND ${source} ORDER BY seq DESC LIMIT 500`,
       sessionId,
       state.cursor,

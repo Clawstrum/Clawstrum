@@ -83,15 +83,76 @@ export function getWatch(store: Store, id: string): Watch | undefined {
   const row = store.get<{ value: string }>('SELECT value FROM metadata WHERE key=?', prefix + id);
   return row ? JSON.parse(row.value) : undefined;
 }
+/**
+ * Ended watches (completed, timed_out, cancelled) never change again, so each Store keeps them
+ * parsed in memory. listWatches then reads only the watch keys from the primary-key index and the
+ * values of watches still active or not seen yet. Before this every call read and parsed every
+ * watch ever made (1,113 rows, 1.4 MB, 3 of them active, on one deployment), once per conversation per
+ * tick: 1,841 calls over 300 ms in 10 h on an NFS-hosted store.
+ */
+const ENDED_WATCH = new Set<Watch['status']>(['completed', 'timed_out', 'cancelled']);
+const endedWatches = new WeakMap<Store, Map<string, Watch>>();
 export function listWatches(store: Store, sessionId?: string): Watch[] {
-  return (
-    store
-      // Metadata keys are case-sensitive namespaces. GLOB uses the primary-key range index;
-      // default SQLite LIKE scans every value, including large unrelated usage/history records.
-      .all<{ value: string }>("SELECT value FROM metadata WHERE key GLOB 'watch:*'")
-      .map((row) => JSON.parse(row.value) as Watch)
-      .filter((row) => !sessionId || row.sessionId === sessionId)
-  );
+  let ended = endedWatches.get(store);
+  if (!ended) endedWatches.set(store, (ended = new Map()));
+  // Key range instead of GLOB: the same rows, read from the covering primary-key index only.
+  // ';' is the character after ':', so the range is exactly the keys that start with 'watch:'.
+  const keys = store
+    .all<{
+      key: string;
+    }>("SELECT key FROM metadata WHERE key>='watch:' AND key<'watch;' ORDER BY key")
+    .map((row) => row.key);
+  const present = new Set(keys);
+  for (const key of ended.keys()) if (!present.has(key)) ended.delete(key);
+  const fresh = new Map<string, Watch>();
+  const missing = keys.filter((key) => !ended.has(key));
+  for (let i = 0; i < missing.length; i += 500) {
+    const chunk = missing.slice(i, i + 500);
+    for (const row of store.all<{ key: string; value: string }>(
+      `SELECT key,value FROM metadata WHERE key IN (${chunk.map(() => '?').join(',')})`,
+      ...chunk,
+    )) {
+      const watch = JSON.parse(row.value) as Watch;
+      fresh.set(row.key, watch);
+      if (ENDED_WATCH.has(watch.status)) ended.set(row.key, watch);
+    }
+  }
+  return keys
+    .map((key) => fresh.get(key) ?? ended.get(key))
+    .filter((row): row is Watch => !!row && (!sessionId || row.sessionId === sessionId));
+}
+/**
+ * The active watches, exactly `listWatches(store, sessionId).filter((w) => w.status === 'active')`
+ * in the same order (by key), read without touching ended watches. The ids come from the
+ * watch_status table, which SQL triggers keep in step with every 'watch:' metadata write (see
+ * Store); each value is still read from metadata and its status checked again, so the metadata
+ * JSON stays the only source of truth. Routine checks (status wakes, polling, health, work-alone)
+ * use this; the `watch list` tool still uses listWatches and returns every watch.
+ */
+export function listActiveWatches(store: Store, sessionId?: string): Watch[] {
+  const ids = (
+    sessionId
+      ? store.all<{ id: string }>(
+          "SELECT id FROM watch_status WHERE status='active' AND session_id=? ORDER BY id",
+          sessionId,
+        )
+      : store.all<{ id: string }>("SELECT id FROM watch_status WHERE status='active' ORDER BY id")
+  ).map((row) => prefix + row.id);
+  const found = new Map<string, Watch>();
+  for (let i = 0; i < ids.length; i += 500) {
+    const chunk = ids.slice(i, i + 500);
+    for (const row of store.all<{ key: string; value: string }>(
+      `SELECT key,value FROM metadata WHERE key IN (${chunk.map(() => '?').join(',')})`,
+      ...chunk,
+    ))
+      found.set(row.key, JSON.parse(row.value) as Watch);
+  }
+  return ids
+    .map((key) => found.get(key))
+    .filter(
+      (row): row is Watch =>
+        !!row && row.status === 'active' && (!sessionId || row.sessionId === sessionId),
+    );
 }
 export function addWatch(
   store: Store,
@@ -260,9 +321,8 @@ export class WatchMonitor {
     if (now - this.lastStatusScan < 60000) return;
     this.lastStatusScan = now;
     const waiting = new Map<string, Watch[]>();
-    for (const watch of listWatches(this.store))
-      if (watch.status === 'active')
-        waiting.set(watch.sessionId, [...(waiting.get(watch.sessionId) ?? []), watch]);
+    for (const watch of listActiveWatches(this.store))
+      waiting.set(watch.sessionId, [...(waiting.get(watch.sessionId) ?? []), watch]);
     for (const [sessionId, watches] of waiting) {
       if (this.skipStatus(sessionId)) continue;
       watches.sort((a, b) => a.createdAt - b.createdAt || a.key.localeCompare(b.key));
@@ -302,10 +362,8 @@ export class WatchMonitor {
   async poll(now = Date.now()): Promise<void> {
     if (this.stopped) return;
     this.statusWakes(now);
-    const due = listWatches(this.store)
-      .filter(
-        (watch) => watch.status === 'active' && Math.min(watch.nextCheck, watch.deadline) <= now,
-      )
+    const due = listActiveWatches(this.store)
+      .filter((watch) => Math.min(watch.nextCheck, watch.deadline) <= now)
       .sort((a, b) => Math.min(a.nextCheck, a.deadline) - Math.min(b.nextCheck, b.deadline))
       .slice(0, 4);
     await Promise.all(

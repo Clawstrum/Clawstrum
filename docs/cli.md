@@ -65,6 +65,7 @@
 | `clawstrum group status [ID]`                                                                          | Show groups, or one                                                                                         |
 | `clawstrum group board SESSION --input JSON_FILE`                                                      | Publish to a group board. See [channel groups](groups.md)                                                   |
 | `clawstrum maintenance status`                                                                         | Show background calls used, remaining and next available                                                    |
+| `clawstrum maintenance backfill-lookups [--pause-ms N] [--max-batches N]`                              | One-time, resumable fill of the lookup tables for rows written before an upgrade. Safe while running        |
 | `clawstrum memory migrate --apply [--channels-root DIR]`                                               | Offline memory migration for an older install. See [memory](memory-lifecycle.md#upgrading-an-older-install) |
 
 ## Reports and checks

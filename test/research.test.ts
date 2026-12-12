@@ -147,7 +147,7 @@ test('schema 2 upgrades to 5 and labels historical harness notices without losin
   old.close();
   const db = new DatabaseSync(path.join(home, 'clawstrum.db'));
   db.exec(
-    'DROP TABLE group_review_routes; DROP TABLE group_receipts; DROP TABLE group_review_jobs; DROP TABLE group_issues; DROP TABLE group_audiences; DROP TABLE group_entries; DROP TABLE group_memberships; DROP TABLE group_channels; DROP TABLE groups; DROP TABLE history_supersessions; DROP TABLE history_usage; DROP TABLE history_records; ALTER TABLE outbox DROP COLUMN origin; DROP TABLE citations; DROP TABLE research_notes; DROP TABLE delegations; DROP TABLE cluster_jobs; ALTER TABLE sessions DROP COLUMN active_model; UPDATE schema_version SET version=2;',
+    'DROP TABLE group_review_routes; DROP TABLE group_receipts; DROP TABLE group_review_jobs; DROP TABLE group_issues; DROP TABLE group_audiences; DROP TABLE group_entries; DROP TABLE group_memberships; DROP TABLE group_channels; DROP TABLE groups; DROP TABLE history_supersessions; DROP TABLE history_usage; DROP TABLE history_records; DROP INDEX outbox_session_origin; ALTER TABLE outbox DROP COLUMN origin; DROP TABLE citations; DROP TABLE research_notes; DROP TABLE delegations; DROP TABLE cluster_jobs; ALTER TABLE sessions DROP COLUMN active_model; UPDATE schema_version SET version=2;',
   );
   db.close();
   const upgraded = new Store(home);

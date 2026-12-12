@@ -8,6 +8,32 @@ import { archiveRecord } from './history.js';
 import { ensureMemory } from './memory.js';
 import { GROUP_SCHEMA } from './groups/schema.js';
 import type { Inbound, NoticeThread, Outbound, Run, Session } from './types.js';
+import { installLookups, LOOKUP_OBJECTS } from './lookups.js';
+
+const CURRENT_SCHEMA_VERSION = 6;
+/**
+ * Every object the additive DDL in the Store constructor creates without a version bump. A store
+ * at CURRENT_SCHEMA_VERSION that already has all of them needs no migration transaction on open.
+ * Add the name here whenever an additive CREATE ... IF NOT EXISTS is added to the constructor.
+ */
+export const ADDITIVE_OBJECTS = [
+  'history_maintenance',
+  'outbox_pending',
+  'runs_active',
+  'outbox_session',
+  'outbox_session_origin',
+  'worker_file_holds',
+  'worker_file_holds_owner',
+  'worker_files',
+  'worker_files_path',
+  'work_alone',
+  'watch_status',
+  'watch_status_active',
+  'watch_status_insert',
+  'watch_status_update',
+  'watch_status_delete',
+  ...LOOKUP_OBJECTS,
+];
 
 function payloadHash(content: string, file?: string | null): string {
   const hash = createHash('sha256').update(content).update('\0');
@@ -40,7 +66,19 @@ export class Store {
     // LIKE is case-sensitive. Without this every such call scans the whole metadata table (266k rows on NFS in
     // one deployment), which starved the daemon's event loop. All LIKE patterns in this codebase match machine IDs.
     this.db.exec('PRAGMA case_sensitive_like=ON');
-    const hasVersion = this.get("SELECT name FROM sqlite_master WHERE name='schema_version'");
+    // One schema read decides both the version check and whether the migration transaction below
+    // is needed. Helper processes (the IPC bridge every 10 s, one MCP server per agent) open a Store
+    // too; on the NFS rollback-journal store each open took BEGIN IMMEDIATE just to find every
+    // object already present, queuing behind the daemon's writers for up to 116 s
+    // (measured on a large NFS-hosted store).
+    const present = new Set(
+      this.all<{ name: string }>(
+        `SELECT name FROM sqlite_master WHERE name IN (${['schema_version', ...ADDITIVE_OBJECTS].map(() => '?').join(',')})`,
+        'schema_version',
+        ...ADDITIVE_OBJECTS,
+      ).map((row) => row.name),
+    );
+    const hasVersion = present.has('schema_version');
     const versions = hasVersion
       ? this.all<{ version: number }>('SELECT version FROM schema_version')
       : [];
@@ -72,19 +110,24 @@ export class Store {
       this.db.exec(
         `PRAGMA busy_timeout=${busyTimeout}; PRAGMA journal_mode=${storage.journalMode}; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;`,
       );
-      this.transaction(() => {
-        const lockedVersions = this.get(
-          "SELECT name FROM sqlite_master WHERE name='schema_version'",
-        )
-          ? this.all<{ version: number }>('SELECT version FROM schema_version')
-          : [];
-        if (
-          lockedVersions.length &&
-          (lockedVersions.length !== 1 || ![1, 2, 3, 4, 5, 6].includes(lockedVersions[0]!.version))
-        )
-          throw new Error('Unsupported database version');
-        if (!lockedVersions.length)
-          this.db.exec(`
+      const current =
+        versions[0]?.version === CURRENT_SCHEMA_VERSION &&
+        ADDITIVE_OBJECTS.every((name) => present.has(name));
+      if (!current)
+        this.transaction(() => {
+          const lockedVersions = this.get(
+            "SELECT name FROM sqlite_master WHERE name='schema_version'",
+          )
+            ? this.all<{ version: number }>('SELECT version FROM schema_version')
+            : [];
+          if (
+            lockedVersions.length &&
+            (lockedVersions.length !== 1 ||
+              ![1, 2, 3, 4, 5, 6].includes(lockedVersions[0]!.version))
+          )
+            throw new Error('Unsupported database version');
+          if (!lockedVersions.length)
+            this.db.exec(`
       CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY);
       INSERT OR IGNORE INTO schema_version VALUES (1);
       CREATE TABLE IF NOT EXISTS sessions (
@@ -132,8 +175,8 @@ export class Store {
         PRIMARY KEY(task_id, scheduled_at)
       );
     `);
-        if (!lockedVersions.length || lockedVersions[0]!.version === 1) {
-          this.db.exec(`
+          if (!lockedVersions.length || lockedVersions[0]!.version === 1) {
+            this.db.exec(`
         ALTER TABLE inbound ADD COLUMN batch_id TEXT;
         ALTER TABLE inbound ADD COLUMN interruptions INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE runs ADD COLUMN logical_id TEXT NOT NULL DEFAULT '';
@@ -150,29 +193,29 @@ export class Store {
         UPDATE inbound SET attempts=0;
         UPDATE schema_version SET version=2;
       `);
-          for (const session of this.all<Session>('SELECT * FROM sessions')) {
-            const cursor = this.get<{ id: string }>(
-              "SELECT id FROM inbound WHERE session_id=? AND kind='user' ORDER BY created_at DESC,id DESC LIMIT 1",
-              session.id,
-            )?.id;
-            if (cursor && /^\d+$/.test(cursor))
-              this.exec(
-                'INSERT INTO discord_cursors(channel_id,message_id) VALUES(?,?)',
-                session.channel_id,
-                cursor,
-              );
+            for (const session of this.all<Session>('SELECT * FROM sessions')) {
+              const cursor = this.get<{ id: string }>(
+                "SELECT id FROM inbound WHERE session_id=? AND kind='user' ORDER BY created_at DESC,id DESC LIMIT 1",
+                session.id,
+              )?.id;
+              if (cursor && /^\d+$/.test(cursor))
+                this.exec(
+                  'INSERT INTO discord_cursors(channel_id,message_id) VALUES(?,?)',
+                  session.channel_id,
+                  cursor,
+                );
+            }
+            for (const run of this.all<Run>('SELECT * FROM runs ORDER BY started_at')) {
+              const ids = JSON.parse(run.message_ids) as string[];
+              const logical = `${run.session_id}:${ids[0]}`;
+              this.exec('UPDATE runs SET logical_id=? WHERE id=?', logical, run.id);
+              if (run.status === 'running' || run.status === 'interrupted')
+                for (const id of ids)
+                  this.exec('UPDATE inbound SET batch_id=? WHERE id=?', logical, id);
+            }
           }
-          for (const run of this.all<Run>('SELECT * FROM runs ORDER BY started_at')) {
-            const ids = JSON.parse(run.message_ids) as string[];
-            const logical = `${run.session_id}:${ids[0]}`;
-            this.exec('UPDATE runs SET logical_id=? WHERE id=?', logical, run.id);
-            if (run.status === 'running' || run.status === 'interrupted')
-              for (const id of ids)
-                this.exec('UPDATE inbound SET batch_id=? WHERE id=?', logical, id);
-          }
-        }
-        if (!lockedVersions.length || lockedVersions[0]!.version < 3) {
-          this.db.exec(`
+          if (!lockedVersions.length || lockedVersions[0]!.version < 3) {
+            this.db.exec(`
             ALTER TABLE outbox ADD COLUMN origin TEXT NOT NULL DEFAULT 'agent';
             UPDATE outbox SET origin='notice' WHERE run_id IS NULL;
             CREATE TABLE citations (key TEXT PRIMARY KEY, metadata_json TEXT NOT NULL, verified_at INTEGER NOT NULL);
@@ -192,9 +235,9 @@ export class Store {
             CREATE INDEX cluster_jobs_due ON cluster_jobs(status,next_check);
             UPDATE schema_version SET version=3;
           `);
-        }
-        if (!lockedVersions.length || lockedVersions[0]!.version < 4)
-          this.db.exec(`
+          }
+          if (!lockedVersions.length || lockedVersions[0]!.version < 4)
+            this.db.exec(`
           CREATE TABLE history_records (
             seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
             session_id TEXT REFERENCES sessions(id), kind TEXT NOT NULL, source TEXT NOT NULL,
@@ -206,22 +249,33 @@ export class Store {
           UPDATE schema_version SET version=4;
           INSERT OR IGNORE INTO metadata(key,value) SELECT 'memory-layout-required','true' WHERE EXISTS(SELECT 1 FROM sessions);
         `);
-        if (!lockedVersions.length || lockedVersions[0]!.version < 5) this.db.exec(GROUP_SCHEMA);
-        // Maintenance runs on the daemon's event loop. The separate group/session indexes
-        // let SQLite scan every channel's raw records for group_id=NULL once per channel.
-        // Cover both scopes and scheduling fields without reading large transcript rows.
-        // This additive index also upgrades existing schema-5 stores without a data migration.
-        this.db.exec(`CREATE INDEX IF NOT EXISTS history_maintenance
+          if (!lockedVersions.length || lockedVersions[0]!.version < 5) this.db.exec(GROUP_SCHEMA);
+          // Maintenance runs on the daemon's event loop. The separate group/session indexes
+          // let SQLite scan every channel's raw records for group_id=NULL once per channel.
+          // Cover both scopes and scheduling fields without reading large transcript rows.
+          // This additive index also upgrades existing schema-5 stores without a data migration.
+          this.db.exec(`CREATE INDEX IF NOT EXISTS history_maintenance
           ON history_records(session_id,group_id,seq,bytes,kind,created_at)`);
-        // The Discord loop polls pendingOutbox several times a second. Without this index each
-        // poll scanned the whole outbox and, per pending row, scanned it again; on NFS that
-        // starved the event loop until deliveries timed out.
-        this.db.exec(
-          'CREATE INDEX IF NOT EXISTS outbox_pending ON outbox(status,session_id,created_at)',
-        );
-        // Subagent file holds and changed-file records (research/file-holds.ts). Additive like the
-        // indexes above: an older daemon ignores the tables, so no version bump or restart order.
-        this.db.exec(`
+          // The Discord loop polls pendingOutbox several times a second. Without this index each
+          // poll scanned the whole outbox and, per pending row, scanned it again; on NFS that
+          // starved the event loop until deliveries timed out.
+          this.db.exec(
+            'CREATE INDEX IF NOT EXISTS outbox_pending ON outbox(status,session_id,created_at)',
+          );
+          // claim() asks "is a run active in this session" inside its write transaction, and
+          // health/restart/watch checks count running runs. With no index each call read the whole
+          // 0.12 GB runs table (config_json is large) while holding the write lock: up to 13 s per
+          // call, 295 slow calls in 10 h (measured on a large NFS-hosted store). Additive, no version bump.
+          this.db.exec('CREATE INDEX IF NOT EXISTS runs_active ON runs(status,session_id)');
+          // Per-conversation outbox reads (recent sends, last agent message time for watch status
+          // wakes) scanned the whole outbox_pending index and sorted. Small table, two small indexes.
+          this.db.exec(`
+          CREATE INDEX IF NOT EXISTS outbox_session ON outbox(session_id,created_at);
+          CREATE INDEX IF NOT EXISTS outbox_session_origin ON outbox(session_id,origin,created_at);
+        `);
+          // Subagent file holds and changed-file records (research/file-holds.ts). Additive like the
+          // indexes above: an older daemon ignores the tables, so no version bump or restart order.
+          this.db.exec(`
           CREATE TABLE IF NOT EXISTS worker_file_holds (path TEXT PRIMARY KEY,
             delegation_id TEXT NOT NULL, acquired_at INTEGER NOT NULL);
           CREATE INDEX IF NOT EXISTS worker_file_holds_owner ON worker_file_holds(delegation_id);
@@ -233,12 +287,60 @@ export class Store {
             active INTEGER NOT NULL DEFAULT 0, since INTEGER, ask TEXT, report TEXT, off_at INTEGER,
             off_reason TEXT, updated_at INTEGER NOT NULL);
         `);
-        if (!lockedVersions.length || lockedVersions[0]!.version < 6)
+          // Lookup tables for the inbound-history search, the newest events of a run and history
+          // character counts (see src/lookups.ts). Tables and triggers only, no table scan, so this
+          // is quick on the live store. Additive, no version bump.
+          installLookups(this, present);
+          // Watches stay stored as JSON in metadata ('watch:<id>'), all of them, as before. This
+          // table mirrors only each watch's id, conversation and status, so routine checks can find
+          // the few active watches without reading the ~1,100 ended ones (on one large
+          // deployment the watch scan was the largest repeated cost). SQL triggers keep it in step
+          // with every metadata write, whoever makes it, including an older daemon after a
+          // rollback; the upsert below re-syncs it every time this migration block runs. Rows are
+          // updated, never deleted. Additive, no version bump.
           this.db.exec(`
+          CREATE TABLE IF NOT EXISTS watch_status (id TEXT PRIMARY KEY, session_id TEXT, status TEXT)
+            WITHOUT ROWID;
+          CREATE INDEX IF NOT EXISTS watch_status_active ON watch_status(session_id,id)
+            WHERE status='active';
+          CREATE TRIGGER IF NOT EXISTS watch_status_insert AFTER INSERT ON metadata
+            WHEN new.key>='watch:' AND new.key<'watch;'
+          BEGIN
+            INSERT INTO watch_status(id,session_id,status) VALUES(substr(new.key,7),
+              CASE WHEN json_valid(new.value) THEN json_extract(new.value,'$.sessionId') END,
+              CASE WHEN json_valid(new.value) THEN json_extract(new.value,'$.status') END)
+            ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, status=excluded.status;
+          END;
+          CREATE TRIGGER IF NOT EXISTS watch_status_update AFTER UPDATE ON metadata
+            WHEN (new.key>='watch:' AND new.key<'watch;') OR (old.key>='watch:' AND old.key<'watch;')
+          BEGIN
+            UPDATE watch_status SET status=NULL
+              WHERE old.key<>new.key AND old.key>='watch:' AND old.key<'watch;' AND id=substr(old.key,7);
+            INSERT INTO watch_status(id,session_id,status)
+              SELECT substr(new.key,7),
+                CASE WHEN json_valid(new.value) THEN json_extract(new.value,'$.sessionId') END,
+                CASE WHEN json_valid(new.value) THEN json_extract(new.value,'$.status') END
+              WHERE new.key>='watch:' AND new.key<'watch;'
+            ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, status=excluded.status;
+          END;
+          CREATE TRIGGER IF NOT EXISTS watch_status_delete AFTER DELETE ON metadata
+            WHEN old.key>='watch:' AND old.key<'watch;'
+          BEGIN
+            UPDATE watch_status SET status=NULL WHERE id=substr(old.key,7);
+          END;
+          INSERT INTO watch_status(id,session_id,status)
+            SELECT substr(key,7),
+              CASE WHEN json_valid(value) THEN json_extract(value,'$.sessionId') END,
+              CASE WHEN json_valid(value) THEN json_extract(value,'$.status') END
+            FROM metadata WHERE key>='watch:' AND key<'watch;'
+          ON CONFLICT(id) DO UPDATE SET session_id=excluded.session_id, status=excluded.status;
+        `);
+          if (!lockedVersions.length || lockedVersions[0]!.version < 6)
+            this.db.exec(`
           ALTER TABLE sessions ADD COLUMN active_model TEXT;
           UPDATE schema_version SET version=6;
         `);
-      });
+        });
     } catch (error) {
       this.db.close();
       throw error;
