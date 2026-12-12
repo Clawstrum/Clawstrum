@@ -18,6 +18,7 @@ import {
   LOOKUP_TABLES,
   sourceRangeSql,
 } from '../src/lookups.js';
+import { MEMORY_REVIEW_SOURCE, CONSOLIDATION_SOURCE } from '../src/consolidation.js';
 import { excludeRefusedInput, refusedRanges } from '../src/refusals.js';
 
 function home() {
@@ -164,7 +165,8 @@ test('the active-watch lookup reads the small mirror table, not the metadata tab
 function dropLookups(store: Store) {
   for (const name of LOOKUP_OBJECTS.filter((n) => /_(insert|update|delete)$/.test(n)))
     store.exec(`DROP TRIGGER ${name}`);
-  for (const table of ['history_inbound', 'events_by_run']) store.exec(`DROP TABLE ${table}`);
+  for (const table of ['history_inbound', 'events_by_run', 'history_chars'])
+    store.exec(`DROP TABLE ${table}`);
 }
 
 test('a new store has the lookup objects and its empty lookup tables are complete at once', () => {
@@ -322,6 +324,88 @@ test('newestRunEvents returns the session-and-run query rows once events_by_run 
       plan(store, 'SELECT id FROM runs WHERE session_id=? AND status=?', 's', 'running'),
       /USING (COVERING )?INDEX runs_active/,
     );
+  } finally {
+    store.close();
+  }
+});
+
+test('history_chars holds SQLite length(content) for every record, and SELECT * is unchanged', () => {
+  const dir = home();
+  let store = new Store(dir);
+  const session = store.ensureSession('555004');
+  try {
+    // Text where JavaScript .length and SQLite length() differ, plus empty and long text.
+    const texts = [
+      'plain',
+      '',
+      'emoji \u{1F600}\u{1F680} x',
+      '中文字符',
+      'x'.repeat(100000),
+      JSON.stringify({ a: 1 }),
+    ];
+    dropLookups(store);
+    texts.forEach((content, i) =>
+      archiveRecord(store, { id: `old:${i}`, sessionId: session.id, kind: 'user', content }),
+    );
+    store.close();
+    store = new Store(dir);
+    texts.forEach((content, i) =>
+      archiveRecord(store, {
+        id: `new:${i}`,
+        sessionId: session.id,
+        kind: i % 2 ? 'assistant' : 'tool_result',
+        content,
+      }),
+    );
+    const row = store.get<Record<string, unknown>>(
+      "SELECT * FROM history_records WHERE id='new:0'",
+    )!;
+    // No new column: archived JSON files and every SELECT * reader see the same fields.
+    assert.ok(!Object.keys(row).some((name) => name.includes('char')), Object.keys(row).join());
+    const stored = () =>
+      store.all<{ id: string; a: number | null; b: number }>(
+        'SELECT h.id, c.chars a, length(h.content) b FROM history_records h LEFT JOIN history_chars c ON c.record_seq=h.seq ORDER BY h.seq',
+      );
+    for (const r of stored())
+      if (r.id.startsWith('new:')) assert.equal(r.a, r.b, r.id);
+      else assert.equal(r.a, null, r.id);
+    const oldSql = (source: string) =>
+      `SELECT seq, length(content) n FROM history_records WHERE session_id IS ? AND group_id IS NULL
+      AND seq>=? AND seq<=? AND seq<? AND ${source} ORDER BY seq DESC LIMIT 500`;
+    const newSql = (source: string) =>
+      `SELECT seq, COALESCE((SELECT chars FROM history_chars WHERE record_seq=history_records.seq),
+        length(content)) n FROM history_records INDEXED BY history_maintenance
+      WHERE session_id IS ? AND group_id IS NULL
+      AND seq>=? AND seq<=? AND seq<? AND ${source} ORDER BY seq DESC LIMIT 500`;
+    // The walk reads only history_maintenance entries; the text is read only when no count is stored.
+    assert.match(
+      plan(store, newSql(MEMORY_REVIEW_SOURCE), session.id, 0, 1e9, 1e9),
+      /SEARCH history_records USING INDEX history_maintenance \(session_id=\? AND group_id=\? AND seq>\? AND seq<\?\)/,
+    );
+    const compare = () => {
+      for (const source of [CONSOLIDATION_SOURCE, MEMORY_REVIEW_SOURCE, '1'])
+        for (const [from, to, before] of [
+          [0, 1e9, 1e9],
+          [3, 10, 9],
+          [0, 1e9, 5],
+        ])
+          assert.deepEqual(
+            store.all(newSql(source), session.id, from, to, before),
+            store.all(oldSql(source), session.id, from, to, before),
+          );
+    };
+    compare();
+    const first = backfillLookups(store, {
+      tables: ['history_chars'],
+      batch: { history_chars: 3 },
+      maxBatches: 1,
+    });
+    assert.equal(first.history_chars!.complete, false);
+    compare();
+    const rest = backfillLookups(store, { tables: ['history_chars'], batch: { history_chars: 3 } });
+    assert.equal(first.history_chars!.inserted + rest.history_chars!.inserted, texts.length);
+    for (const r of stored()) assert.equal(r.a, r.b, r.id);
+    compare();
   } finally {
     store.close();
   }

@@ -16,8 +16,11 @@ import type { Store } from './store.js';
  *   (refusedRanges). The old query read every history record of the conversation to find them.
  * - events_by_run: seq and run of every event that names a run (interruption snapshot). The old
  *   query walked the conversation's whole event log backwards to find a run with few events.
+ * - history_chars: SQLite length(content) of each history record (consolidation skipToTail),
+ *   so counting characters does not read the text. Readers fall back to length(content) per
+ *   record, so this one needs no completeness check.
  */
-export const LOOKUP_TABLES = ['history_inbound', 'events_by_run'] as const;
+export const LOOKUP_TABLES = ['history_inbound', 'events_by_run', 'history_chars'] as const;
 export type LookupTable = (typeof LOOKUP_TABLES)[number];
 /** Every schema object below, for Store's ADDITIVE_OBJECTS. */
 export const LOOKUP_OBJECTS = [
@@ -31,6 +34,9 @@ export const LOOKUP_OBJECTS = [
   'events_by_run_insert',
   'events_by_run_update',
   'events_by_run_delete',
+  'history_chars',
+  'history_chars_insert',
+  'history_chars_update',
 ] as const;
 const INBOUND = "id>='inbound:' AND id<'inbound;'";
 const NEW_INBOUND = "new.id>='inbound:' AND new.id<'inbound;'";
@@ -38,21 +44,29 @@ const OLD_INBOUND = "old.id>='inbound:' AND old.id<'inbound;'";
 const SOURCE: Record<LookupTable, string> = {
   history_inbound: 'history_records',
   events_by_run: 'events',
+  history_chars: 'history_records',
 };
 const TRIGGER: Record<LookupTable, string> = {
   history_inbound: 'history_inbound_insert',
   events_by_run: 'events_by_run_insert',
+  history_chars: 'history_chars_insert',
 };
 const FILL: Record<LookupTable, string> = {
   history_inbound: `INSERT OR IGNORE INTO history_inbound(seq,session_id,id)
     SELECT seq,session_id,id FROM history_records WHERE seq>=? AND seq<=? AND ${INBOUND}`,
   events_by_run: `INSERT OR IGNORE INTO events_by_run(seq,run_id)
     SELECT seq,run_id FROM events WHERE seq>=? AND seq<=? AND run_id IS NOT NULL`,
+  // Records already counted are skipped without reading their text.
+  history_chars: `INSERT OR IGNORE INTO history_chars(record_seq,chars)
+    SELECT seq,length(content) FROM history_records WHERE seq>=? AND seq<=?
+    AND seq NOT IN (SELECT record_seq FROM history_chars WHERE record_seq>=? AND record_seq<=?)`,
 };
 /** Sequence numbers per backfill transaction: rows the fill must read for each table. */
 const BATCH: Record<LookupTable, number> = {
   history_inbound: 5000,
   events_by_run: 5000,
+  // 500 took up to 12.8 s per transaction on the 16.6 GB copy (large texts); 200 keeps it near 5 s.
+  history_chars: 200,
 };
 const markerKey = (table: LookupTable) => 'lookup-backfill:' + table;
 interface Marker {
@@ -111,6 +125,17 @@ export function installLookups(store: Store, present: Set<string>): void {
       WHEN old.run_id IS NOT NULL
     BEGIN
       UPDATE events_by_run SET run_id=NULL WHERE seq=old.seq;
+    END;
+
+    CREATE TABLE IF NOT EXISTS history_chars (record_seq INTEGER PRIMARY KEY, chars INTEGER NOT NULL);
+    CREATE TRIGGER IF NOT EXISTS history_chars_insert AFTER INSERT ON history_records
+    BEGIN
+      INSERT OR IGNORE INTO history_chars(record_seq,chars) VALUES(new.seq,length(new.content));
+    END;
+    CREATE TRIGGER IF NOT EXISTS history_chars_update AFTER UPDATE OF seq,content ON history_records
+    BEGIN
+      INSERT INTO history_chars(record_seq,chars) VALUES(new.seq,length(new.content))
+        ON CONFLICT(record_seq) DO UPDATE SET chars=excluded.chars;
     END;
   `);
   for (const table of LOOKUP_TABLES) {
@@ -186,7 +211,8 @@ export function backfillLookups(
         to = Math.min(state.next + size - 1, state.through);
       const started = Date.now();
       store.transaction(() => {
-        const params = [from, to];
+        // The fill statements take the range once or twice.
+        const params = FILL[table].split('?').length === 5 ? [from, to, from, to] : [from, to];
         stats.inserted += Number(store.exec(FILL[table], ...params).changes);
         const next: Marker = { ...state, next: to + 1, complete: to >= state.through };
         store.exec(

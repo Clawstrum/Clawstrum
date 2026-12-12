@@ -287,9 +287,9 @@ export class Store {
             active INTEGER NOT NULL DEFAULT 0, since INTEGER, ask TEXT, report TEXT, off_at INTEGER,
             off_reason TEXT, updated_at INTEGER NOT NULL);
         `);
-          // Lookup tables for the inbound-history search and the newest events of a run (see
-          // src/lookups.ts). Tables and triggers only, no table scan, so this is quick on the live
-          // store. Additive, no version bump.
+          // Lookup tables for the inbound-history search, the newest events of a run and history
+          // character counts (see src/lookups.ts). Tables and triggers only, no table scan, so this
+          // is quick on the live store. Additive, no version bump.
           installLookups(this, present);
           // Watches stay stored as JSON in metadata ('watch:<id>'), all of them, as before. This
           // table mirrors only each watch's id, conversation and status, so routine checks can find
