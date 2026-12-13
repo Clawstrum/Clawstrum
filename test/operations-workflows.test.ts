@@ -410,6 +410,10 @@ test('a conversation waiting on watches gets one status wake per quiet hour', (t
     wakes()[0]!.content,
     /Do not repeat a question you already asked that is still unanswered: if it is about work they already asked for and is cheap to undo \(for example moving waiting work onto an idle server we hold\), do it now and report it; otherwise leave it out\./,
   );
+  assert.match(
+    wakes()[0]!.content,
+    /read each item's last progress time \(each agent, copy or job\), not only a total count; name every item with no progress for more than twice its usual interval/,
+  );
   monitor.statusWakes(now + hour + 120000);
   assert.equal(wakes().length, 1, 'not again within the hour');
   f.store.exec(
