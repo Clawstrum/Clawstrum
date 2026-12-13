@@ -3,7 +3,7 @@ import path from 'node:path';
 import type { Store } from './store.js';
 import type { Config } from './config.js';
 import { lockStatus } from './lock.js';
-import { listWatches } from './watches.js';
+import { listActiveWatches } from './watches.js';
 import { restartStatus } from './restart.js';
 import { storagePolicy } from './storage.js';
 import { lastFile } from './boot-guard.js';
@@ -19,7 +19,7 @@ export function healthChecks(
   const checks: Array<{ check: string; ok: boolean; detail: string }> = [];
   const count = (sql: string, ...params: Array<string | number>) =>
     store.get<{ n: number }>(sql, ...params)!.n;
-  const watches = listWatches(store).filter((watch) => watch.status === 'active');
+  const watches = listActiveWatches(store);
   const backlog =
     count("SELECT count(*) n FROM inbound WHERE status IN ('queued','running')") +
     count("SELECT count(*) n FROM delegations WHERE status IN ('queued','running')") +

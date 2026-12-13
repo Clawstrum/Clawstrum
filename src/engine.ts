@@ -92,6 +92,7 @@ import { turnFailureNotice } from './failure-notice.js';
 import { researchEnvironment } from './research/config.js';
 import { GroupReviews } from './groups/review.js';
 import { syncGroups, expireGroupEntries } from './groups/store.js';
+import { newestRunEvents } from './lookups.js';
 /** Bound duplicate comparisons to recently delivered messages from the same answer. */
 const RECAP_WINDOW_MS = 120_000;
 const RECAP_MIN_CHARS = 300;
@@ -470,11 +471,8 @@ export class Engine {
           account: s.accountId,
           lastActivity: s.lastActivity,
         })),
-        events: this.store.all(
-          'SELECT type,content,created_at FROM events WHERE session_id=(SELECT session_id FROM runs WHERE id=?) AND run_id=? ORDER BY seq DESC LIMIT 20',
-          state.runId,
-          state.runId,
-        ),
+        // Through the events_by_run lookup table once it is complete (src/lookups.ts).
+        events: newestRunEvents(this.store, state.runId),
       };
       const file = path.join(this.store.home, 'diagnostics', `${state.runId}.json`);
       writePrivate(file, JSON.stringify(data, null, 2));

@@ -4,7 +4,7 @@ import type { Config } from './config.js';
 import type { Store } from './store.js';
 import type { Run } from './types.js';
 import type { RegisterFn } from './mcp.js';
-import { listWatches } from './watches.js';
+import { listActiveWatches } from './watches.js';
 import { nextOccurrence } from './scheduler.js';
 import { hostTimeZone, localStamp } from './context.js';
 import { readableTimes } from './tool-times.js';
@@ -107,9 +107,7 @@ export function lastProgress(store: Store, state: WorkAloneState): number {
 }
 
 export function pendingWork(store: Store, sessionId: string): string[] {
-  const watches = listWatches(store)
-    .filter((w) => w.sessionId === sessionId && w.status === 'active')
-    .map((w) => `watch ${w.key}`);
+  const watches = listActiveWatches(store, sessionId).map((w) => `watch ${w.key}`);
   const jobs = store
     .all<{
       id: string;
