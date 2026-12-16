@@ -227,7 +227,7 @@ test('research_search ranks with bm25 from the start when Jev is unavailable', a
   const j = jev(() => ({ status: 'unavailable', reason: 'missing_key' }));
   const r = await searchLiterature(input, deps(t, { fetch: net.fn, decisions: j.client }));
   assert.equal(r.grader, 'bm25');
-  assert.match(r.fallback!, /jev: no Jev API key/);
+  assert.match(r.fallback!, /jev: no decisions API key/);
   assert.ok(r.warnings.some((w) => /whole run re-ranked by bm25/.test(w)));
   assert.equal(r.cost.jev_ok, 0);
   assert.ok(j.inputs.length <= 24);
@@ -254,7 +254,7 @@ test('research_search moves the whole run to bm25 when Jev fails mid-run', async
   );
   assert.ok(r.cost.jev_ok >= 20);
   assert.equal(r.grader, 'bm25');
-  assert.match(r.fallback!, /^jev: .*(in a row failed|Jev calls failed).*transport_error/);
+  assert.match(r.fallback!, /^jev: .*(in a row failed|decision calls failed).*transport_error/);
   const saved = artifact(r.artifact);
   assert.ok(
     saved.ranked.every((x: any) => x.grader === 'bm25' && Math.abs(x.score - x.pre) < 1e-4),

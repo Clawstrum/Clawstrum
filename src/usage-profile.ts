@@ -264,7 +264,7 @@ export function usageProfile(
       identity: `jev:${row.id}`,
       sessionId: row.sessionId ?? row.scope,
       role: `jev:${row.feature}`,
-      provider: 'jev',
+      provider: row.requestedModel?.startsWith('gemini-decision-') ? 'gemini-decisions' : 'jev',
       account: 'api',
       model: row.resolvedModel ?? row.requestedModel,
       totals,
@@ -342,7 +342,7 @@ export function usageProfile(
       'Cache reads, cache writes and fresh input are separate. Percentages use reported tokens, not subscription quota or actual bills. Models have different costs; inspect provider/model/account rows.',
       'Only Clawstrum-owned callbacks are instrumented; external scripts/plugins are outside this hook inventory. These callback hooks are Claude SDK hooks; no observations on Codex means not applicable, not free indirect processing. Local hooks make no separate model calls. Returned text is counted in characters, with identical fields deduplicated; its later processing is included in lead/subagent usage and cannot be separately attributed in tokens. Hook batches flush every 30 seconds or on close and can be lost on hard kills.',
       'Fresh Claude queries use modelUsage totals. Resumed Claude uses per-turn main-loop usage plus observed native requests because some runtimes return lifetime modelUsage on resume. Unobserved native compaction/sidechain tokens and cost are unknown on resumed queries; totals can be lower bounds. Native requests are never added twice.',
-      'Historical snapshots and new time-window deltas are separate. Jev output counters are unknown on old records; cached Jev lookups add no API tokens. Group/shared maintenance appears only in all-scope reports.',
+      'Historical snapshots and new time-window deltas are separate. Decision-model (Jev or Gemini Decision) output counters are unknown on old Jev records; cached lookups add no API tokens. Group/shared maintenance appears only in all-scope reports.',
       'Reports use bounded keyset scans of small metadata records, no model calls, no event/history scan and no long read transaction. Truncation makes totals incomplete.',
     ],
   };

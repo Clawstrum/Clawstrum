@@ -139,6 +139,8 @@ export function geminiStateAuthProblem(account: { home: string }): string | unde
 /** Environment variables that select API-key, cloud or gateway auth. Removed for every Gemini run. */
 export const geminiForbiddenEnv = [
   'GEMINI_API_KEY',
+  // The decisions API key is for the MCP server only (decisionEnvironment), never for agy itself.
+  'GEMINI_DECISIONS_API_KEY',
   'GOOGLE_API_KEY',
   'GEMINI_BASE_URL',
   'GOOGLE_GEMINI_BASE_URL',

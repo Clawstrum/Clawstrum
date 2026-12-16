@@ -5,7 +5,13 @@ import { z } from 'zod';
 import type { Store } from '../store.js';
 import { writePrivate } from '../files.js';
 import { abortAfter } from '../async.js';
-import type { DecisionsConfig } from './config.js';
+import {
+  decisionBackend,
+  decisionKeyEnv,
+  decisionUsdPerMillion,
+  type DecisionBackend,
+  type DecisionsConfig,
+} from './config.js';
 import {
   OPENROUTER_URL,
   openRouterBody,
@@ -136,20 +142,20 @@ export function decisionProvider(config: DecisionsConfig) {
   return config.provider === 'openrouter'
     ? { name: 'openrouter' as const, ...config.openrouter }
     : {
-        name: 'jev' as const,
+        // Jev or Gemini Decision, chosen by the model name.
+        name: decisionBackend(config),
         model: config.model,
-        apiKeyEnv: config.apiKeyEnv,
+        apiKeyEnv: decisionKeyEnv(config),
         foregroundTimeoutMs: config.foregroundTimeoutMs,
-        inputUsdPerMillion: config.inputUsdPerMillion,
+        inputUsdPerMillion: decisionUsdPerMillion(config),
         outputUsdPerMillion: 0,
       };
 }
 export function decisionKey(config: DecisionsConfig, env: NodeJS.ProcessEnv = process.env) {
   // Only the configured provider's key counts: a Jev key never sends to OpenRouter or the reverse.
   if (config.provider === 'openrouter') return env[config.openrouter.apiKeyEnv] || undefined;
-  return (
-    env[config.apiKeyEnv] || (config.apiKeyEnv === 'JEV_API_KEY' ? env.TYPESAFE_API_KEY : undefined)
-  );
+  const name = decisionKeyEnv(config);
+  return env[name] || (name === 'JEV_API_KEY' ? env.TYPESAFE_API_KEY : undefined);
 }
 export function decisionsAvailable(config: DecisionsConfig, env: NodeJS.ProcessEnv = process.env) {
   return config.enabled && !!decisionKey(config, env);
@@ -161,6 +167,89 @@ export function decisionEnvironment(
 ): Record<string, string> {
   const key = config.enabled ? decisionKey(config, env) : undefined;
   return key ? { [decisionProvider(config).apiKeyEnv]: key } : {};
+}
+
+const ENDPOINT: Record<DecisionBackend, string> = {
+  jev: 'https://api.typesafe.ai/v1/systemone',
+  gemini: 'https://generativelanguage.googleapis.com/v1beta/decisions',
+};
+/** Gemini choice criteria are plain strings; Jev's structured option fields become one fixed text. */
+function criterionText(value: Extract<Question, { type: 'choice' }>['criteria'][string]): string {
+  if (typeof value === 'string') return value;
+  return [
+    value.skill !== undefined ? `Skill: ${value.skill}` : '',
+    value.what,
+    value.not_for !== undefined ? `Not for: ${value.not_for}` : '',
+    value.examples?.length
+      ? 'Examples: ' + value.examples.map((e) => JSON.stringify(e)).join('; ')
+      : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+/**
+ * Request body for the configured backend. Jev reads `state` as JSON. Gemini's `input` is text: the
+ * same state is sent as sorted-key JSON (Google's guidance for structured data), so instructions
+ * that name state fields such as `task` or `candidates[0].passage` keep their meaning.
+ */
+export function decisionBody(
+  model: string,
+  state: unknown,
+  questions: Record<string, Question>,
+): string {
+  if (decisionBackend({ model }) === 'jev') return canonical({ model, state, questions });
+  return canonical({
+    model,
+    input: typeof state === 'string' && state ? state : (canonical(state) ?? 'null'),
+    questions: Object.fromEntries(
+      Object.entries(questions).map(([id, q]) => [
+        id,
+        q.type === 'choice'
+          ? {
+              ...q,
+              criteria: Object.fromEntries(
+                Object.entries(q.criteria).map(([k, v]) => [k, criterionText(v)]),
+              ),
+            }
+          : q,
+      ]),
+    ),
+  });
+}
+/**
+ * Gemini responses carry no `model` and name usage differently. Map them to the Jev shape so one
+ * validator, cache and budget serve both. `blocked` is set when Google's input filter refused it.
+ */
+export function fromGeminiDecision(
+  raw: unknown,
+  model: string,
+): { raw: unknown; blocked?: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { raw };
+  const r = raw as Record<string, unknown>;
+  const usage = z
+    .object({
+      total_input_tokens: z.number().int().nonnegative(),
+      total_output_tokens: z.number().int().nonnegative().optional(),
+    })
+    .safeParse(r.usage);
+  const feedback = z
+    .object({ block_reason: z.string().min(1).optional() })
+    .safeParse(r.prompt_feedback);
+  return {
+    raw: {
+      model,
+      answers: r.answers ?? {},
+      ...(usage.success
+        ? {
+            usage: {
+              input_tokens: usage.data.total_input_tokens,
+              output_tokens: usage.data.total_output_tokens ?? 0,
+            },
+          }
+        : {}),
+    },
+    blocked: feedback.success ? feedback.data.block_reason : undefined,
+  };
 }
 export function validateDecision(
   raw: unknown,
@@ -229,7 +318,7 @@ export function validateDecision(
   return { model: base.model, answers, usage: base.usage };
 }
 
-/** One endpoint (Jev or OpenRouter) and one durable budget/cache across daemon and MCP processes. */
+/** One endpoint (Jev, Gemini Decision or OpenRouter) and one durable budget/cache across daemon and MCP processes. */
 export class DecisionService {
   constructor(
     readonly store: Store,
@@ -266,12 +355,12 @@ export class DecisionService {
         throw new Error('choice_count');
     const provider = decisionProvider(this.config);
     const model = provider.model;
-    // The size limit and cache key cover the same state and questions for either provider.
+    // The size limit and cache key cover the same state and questions for every provider.
     const body = canonical({ model, state: input.state, questions });
     const payload =
       provider.name === 'openrouter'
         ? openRouterBody(model, canonical({ state: input.state, questions }), questions)
-        : body;
+        : decisionBody(model, input.state, questions);
     const requestHash = decisionHash({
       model,
       feature: input.feature,
@@ -423,15 +512,15 @@ export class DecisionService {
         try {
           response = await abortAfter(
             this.transport(
-              provider.name === 'openrouter'
-                ? OPENROUTER_URL
-                : 'https://api.typesafe.ai/v1/systemone',
+              provider.name === 'openrouter' ? OPENROUTER_URL : ENDPOINT[provider.name],
               {
                 method: 'POST',
                 redirect: 'error',
                 signal,
                 headers: {
-                  Authorization: `Bearer ${apiKey}`,
+                  ...(provider.name === 'gemini'
+                    ? { 'x-goog-api-key': apiKey }
+                    : { Authorization: `Bearer ${apiKey}` }),
                   'Content-Type': 'application/json',
                   'User-Agent': 'Clawstrum/0.1',
                 },
@@ -463,7 +552,12 @@ export class DecisionService {
             await delay(Math.max(0, wait), undefined, { signal });
             continue;
           }
-          const raw = await abortAfter(response.json(), signal);
+          const json = await abortAfter(response.json(), signal);
+          const mapped =
+            provider.name === 'gemini'
+              ? fromGeminiDecision(json, model)
+              : { raw: json as unknown, blocked: undefined };
+          const raw = mapped.raw as { usage?: unknown } | null;
           const usage = z
             .object({
               input_tokens: z.number().int().nonnegative(),
@@ -487,6 +581,7 @@ export class DecisionService {
             record.reportedOutputTokens! += usage.data.output_tokens;
             record.usageUnknownAttempts--;
           }
+          if (mapped.blocked) return finish({ status: 'unavailable', id, reason: 'blocked' });
           let decoded: DecisionResponse;
           try {
             decoded = validateDecision(

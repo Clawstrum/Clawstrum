@@ -8,7 +8,7 @@ import { writePrivate } from './files.js';
 import { rememberSecret, rememberSecretName } from './secrets.js';
 import { researchSchema } from './research/config.js';
 import { groupsSchema } from './groups/config.js';
-import { decisionsSchema } from './decisions/config.js';
+import { decisionKeyEnv, decisionsSchema } from './decisions/config.js';
 import { accountSchema, validateAccounts } from './account-schema.js';
 import { loadAccountRegistry, registryPath, setAccountTokens } from './account-registry.js';
 
@@ -389,7 +389,7 @@ export function canonicalPath(filename: string, hops = 32): string {
 export function normalizeConfig(home: string, value: unknown): Config {
   const config = configSchema.parse(value);
   // Custom key names the secret pattern misses stay out of agent environments too.
-  rememberSecretName(config.decisions.apiKeyEnv);
+  rememberSecretName(decisionKeyEnv(config.decisions));
   rememberSecretName(config.decisions.openrouter.apiKeyEnv);
   for (const a of config.accounts) {
     if (a.tokenEnv) rememberSecretName(a.tokenEnv);

@@ -145,11 +145,11 @@ const JEV_CTX =
   '`a_research_question` is what a researcher is searching the literature for. `b_project_context` describes their project and why they are searching; use it to judge what they need. `c_paper_title` and `d_paper_abstract` describe one candidate paper. ';
 const FATAL_JEV: Record<string, string> = {
   disabled: 'decisions disabled in configuration',
-  missing_key: 'no Jev API key configured',
-  budget: 'Jev daily budget exhausted',
-  http_401: 'Jev HTTP 401: key rejected',
-  http_402: 'Jev HTTP 402: out of credit',
-  http_403: 'Jev HTTP 403: key rejected',
+  missing_key: 'no decisions API key configured',
+  budget: 'decisions daily budget exhausted',
+  http_401: 'decisions HTTP 401: key rejected',
+  http_402: 'decisions HTTP 402: out of credit',
+  http_403: 'decisions HTTP 403: key rejected',
 };
 
 export type ParsedId =
@@ -714,7 +714,7 @@ class SearchRun {
       // A dead or hanging service shows up in the first wave of calls; don't wait for three retries each.
       if (++this.jev.attemptFails >= 12 && this.jev.ok === 0) {
         this.jevTrip(
-          `first ${this.jev.attemptFails} Jev calls all failed, last: ${this.jev.lastErr}`,
+          `first ${this.jev.attemptFails} decision calls all failed, last: ${this.jev.lastErr}`,
         );
         return null;
       }
@@ -725,9 +725,9 @@ class SearchRun {
     this.jev.consec++;
     const n = this.jev.ok + this.jev.fail;
     if (this.jev.consec >= 8)
-      this.jevTrip(`8 Jev calls in a row failed, last: ${this.jev.lastErr}`);
+      this.jevTrip(`8 decision calls in a row failed, last: ${this.jev.lastErr}`);
     else if (n >= 20 && this.jev.fail / n > 0.25)
-      this.jevTrip(`${this.jev.fail} of ${n} Jev calls failed, last: ${this.jev.lastErr}`);
+      this.jevTrip(`${this.jev.fail} of ${n} decision calls failed, last: ${this.jev.lastErr}`);
     return null;
   }
 
@@ -778,14 +778,14 @@ class SearchRun {
     const tried = this.jev.ok + this.jev.fail;
     // More than 5 % unanswered would leave a hole in the ranking; a different grader for them would mix scales.
     if (tried >= 20 && this.jev.fail / tried > 0.05) {
-      this.jevTrip(`${this.jev.fail} of ${tried} papers got no Jev answer after retries`);
+      this.jevTrip(`${this.jev.fail} of ${tried} papers got no decision answer after retries`);
       return;
     }
     const lost = failed.filter((it) => it.jev === undefined);
     for (const it of lost) it.jev = null; // ranked after the graded papers, by pre-rank
     if (lost.length)
       this.warn(
-        `${lost.length} papers got no Jev answer after retries (ranked after the graded ones)`,
+        `${lost.length} papers got no decision answer after retries (ranked after the graded ones)`,
       );
     const late = todo.filter((it) => it.jev === undefined).length;
     if (late) this.warn(`time budget: ${late} papers not graded (ranked after the graded ones)`);
