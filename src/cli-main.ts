@@ -133,7 +133,7 @@ clawstrum prose lint FILE
 clawstrum subagents profile [SESSION] [--since ISO_DATE] [--limit N] [--offset N]  (workers is an accepted alias)
 clawstrum performance [SESSION] [--since ISO_DATE] [--limit N]
 clawstrum usage profile [SESSION] [--day YYYY-MM-DD|today|yesterday] [--timezone ZONE] [--since ISO --until ISO] [--format json|markdown]
-clawstrum jev profile [SESSION] [--since ISO_DATE] [--limit N] [--offset N]
+clawstrum jev profile [SESSION] [--since ISO_DATE] [--limit N] [--offset N]  (decision-model calls, Jev or Gemini Decision)
 clawstrum watch add SESSION --key KEY --input JSON | list [SESSION] | cancel ID
 clawstrum review collect|pending [--from DAY --through DAY] [--config JSON] [--output DIRECTORY]
 clawstrum review complete --date DAY --report FILE [--output DIRECTORY]

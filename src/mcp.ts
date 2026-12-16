@@ -76,7 +76,7 @@ export function registerCoreTools(register: RegisterFn, ctx: CoreToolContext): v
     'history',
     {
       description:
-        'Navigate raw history without truncation loss. search/list return stable record IDs and nextAfter; read returns nextOffset. rank returns a local lexical shortlist, optionally reranked by Jev, with raw paths and superseding corrections; use full reads to verify passages and search/list for exhaustive coverage. from/to take a time with an offset, as records show it. Superseded records are historical evidence, not current guidance.',
+        'Navigate raw history without truncation loss. search/list return stable record IDs and nextAfter; read returns nextOffset. rank returns a local lexical shortlist, optionally reranked by the configured decision model (decisions.provider and decisions.model), with raw paths and superseding corrections; use full reads to verify passages and search/list for exhaustive coverage. from/to take a time with an offset, as records show it. Superseded records are historical evidence, not current guidance.',
       inputSchema: {
         action: z.enum(['search', 'list', 'read', 'rank']),
         scope: z.enum(['channel', 'shared', 'group']).default('channel'),
