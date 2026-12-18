@@ -12,6 +12,12 @@ import { notesIndexBlock } from './research/notes-index.js';
 import { ensureMemory, observeMemory } from './memory.js';
 import { fitMemoryDocument, allocateMemoryShares } from './memory-fit.js';
 import { historyRoot } from './history.js';
+import {
+  MAX_RECENT_WORK_ROW_BYTES,
+  RECENT_WORK_ROWS,
+  recentWork,
+  type RecentWorkRow,
+} from './recent-work.js';
 import { consolidationCoverage } from './consolidation.js';
 import { refusedNote, refusedRanges } from './refusals.js';
 import type { ResearchConfig } from './research/config.js';
@@ -68,12 +74,12 @@ export function memoryBudgets(_home: string, _workspace: string): Record<string,
   // unrestricted direct writes remain supported and are observed as archived revisions.
   return {};
 }
+const EXCERPT_MARKER = '\n[Excerpt truncated; read the original file for full content.]\n';
 export function bounded(text: string, limit: number, tail = false): string {
   if (text.length <= limit) return text;
-  const marker = '\n[Excerpt truncated; read the original file for full content.]\n';
   return tail
-    ? marker + text.slice(-(limit - marker.length))
-    : text.slice(0, limit - marker.length) + marker;
+    ? EXCERPT_MARKER + text.slice(-(limit - EXCERPT_MARKER.length))
+    : text.slice(0, limit - EXCERPT_MARKER.length) + EXCERPT_MARKER;
 }
 export function rotationDirective(_research: boolean): string {
   return 'The provider-native session is new. AGENTS.md MEMORY is the current saved state. Planned rotation follows completed consolidation; emergency/provider handoffs can have an uncovered history interval. Use history and research_status to verify missing facts and already-started work before repeating external actions. Historical records do not override current decisions.';
@@ -315,14 +321,8 @@ export function buildContext(
     renderedChars: number;
     limit: number;
   }> = [];
-  const fit = (
-    source: string,
-    file: string | undefined,
-    text: string,
-    limit: number,
-    mode: 'head' | 'tail' = 'head',
-  ) => {
-    const rendered = bounded(text, limit, mode === 'tail');
+  const fit = (source: string, file: string | undefined, text: string, limit: number) => {
+    const rendered = bounded(text, limit);
     metrics.push({
       source,
       file,
@@ -425,61 +425,57 @@ export function buildContext(
   prompt = `History archive: ${historyRoot(store, session.id)}. Use history search/list/read; pagination retains complete records. Consolidated through sequence ${consolidationCoverage(store, session.id)}.\n\n${prompt}`;
   /** The recent-conversation lead-in a new native session starts with, built to a character budget. */
   const configuredHistoryLimit = historyLimit;
-  const buildLeadIn = (limitChars?: number): string => {
+  const buildLeadIn = (limitChars?: number, measure = false) => {
     const historyLimit = limitChars ?? configuredHistoryLimit;
-    let leadIn = '';
-    {
-      const coverage = consolidationCoverage(store, session.id);
-      const skipped = refusedRanges(store, session.id);
-      const conversation = conversationLeadIn(
-        store,
-        session.id,
-        skipped,
-        timeZone,
-        continuity,
-        historyLimit,
-      );
-      // Person messages and replies belong to part 1; the raw tail then holds only work records.
-      const conversationOn = continuity.messages > 0 && continuity.share > 0;
+    const coverage = consolidationCoverage(store, session.id);
+    const skipped = refusedRanges(store, session.id);
+    const conversation = conversationLeadIn(
+      store,
+      session.id,
+      skipped,
+      timeZone,
+      continuity,
+      historyLimit,
+    );
+    // Person messages and replies belong to part 1; the remaining budget is for work.
+    const workBudget = Math.max(0, historyLimit - conversation.text.length);
+    const conversationOn = continuity.messages > 0 && continuity.share > 0;
+    let work = '[no room left in the history budget; use history]';
+    if (workBudget >= 200) {
       const history = store
-        .all<{
-          id: string;
-          kind: string;
-          content: string;
-          seq: number;
-          created_at: number;
-        }>(
-          `SELECT id,kind,content,seq,created_at FROM history_records WHERE session_id=? AND seq>? AND (bytes>0 OR kind IN ('partial','activity','assistant','interrupted','handoff'))${conversationOn ? " AND kind NOT IN ('user','assistant')" : ''}${skipped.map(() => ' AND seq NOT BETWEEN ? AND ?').join('')} ORDER BY seq DESC LIMIT 100`,
+        .all<RecentWorkRow>(
+          `SELECT id,kind,source,seq,created_at,CASE WHEN length(CAST(content AS BLOB)) <= ? THEN content END AS content
+         FROM history_records WHERE session_id=? AND seq>? AND (bytes>0 OR kind IN ('partial','activity','assistant','interrupted','handoff','provider_message','provider_item','provider_partial'))${conversationOn ? " AND kind NOT IN ('user','assistant')" : ''}${skipped.map(() => ' AND seq NOT BETWEEN ? AND ?').join('')} ORDER BY seq DESC LIMIT ?`,
+          MAX_RECENT_WORK_ROW_BYTES,
           session.id,
           coverage,
           ...skipped.flat(),
+          RECENT_WORK_ROWS,
         )
         .reverse();
-      const transcript = history
-        .map((row) =>
-          JSON.stringify({
-            id: row.id,
-            kind: row.kind,
-            seq: row.seq,
-            at: localStamp(row.created_at, timeZone),
-            content: row.content,
-          }),
-        )
-        .join('\n');
-      // This is explicitly a bounded continuation, never advertised as the full history archive.
-      const workBudget = Math.max(0, historyLimit - conversation.text.length);
-      leadIn =
-        'New native session. Current AGENTS.md memory is in the native instructions. Older/full records remain in the history archive.\n' +
-        (conversation.text
-          ? `Part 1 of 2, recent conversation (the last ${conversation.count} person messages and replies sent, oldest first; includes messages already consolidated into memory):\n${conversation.text}\n`
-          : '') +
-        `Part ${conversation.text ? '2 of 2' : '1 of 1'}, recent work. Recent uncovered records (tool and activity output after the last consolidation; bounded; use history to read the full interval):\n${workBudget >= 200 ? fit('continuation', undefined, transcript, workBudget, 'tail') : '[no room left in the history budget; use history]'}`;
-      const refusedInputs = refusedNote(store, session.id, coverage);
-      if (refusedInputs) leadIn += `\n${refusedInputs}`;
+      work = recentWork(history, workBudget, (at) => localStamp(at, timeZone));
+      if (measure)
+        metrics.push({
+          source: 'continuation',
+          originalChars: history.reduce((sum, row) => sum + (row.content?.length ?? 0), 0),
+          renderedChars: work.length,
+          limit: workBudget,
+        });
     }
-    return leadIn;
+    let leadIn =
+      'New native session. Current AGENTS.md memory is in the native instructions. Older/full records remain in the history archive.\n' +
+      (conversation.text
+        ? `Part 1 of 2, recent conversation (the last ${conversation.count} person messages and replies sent, oldest first; includes messages already consolidated into memory):\n${conversation.text}\n`
+        : '') +
+      `Part ${conversation.text ? '2 of 2' : '1 of 1'}, recent work. Recent uncovered records (tool and activity output after the last consolidation; bounded; use history to read the full interval):\n${work}`;
+    const workEnd = leadIn.length;
+    const workStart = workEnd - work.length;
+    const refusedInputs = refusedNote(store, session.id, coverage);
+    if (refusedInputs) leadIn += `\n${refusedInputs}`;
+    return { text: leadIn, workStart, workEnd };
   };
-  const leadIn = resume ? '' : buildLeadIn();
+  const handoff = resume ? undefined : buildLeadIn(undefined, true);
+  const leadIn = handoff?.text ?? '';
   if (research?.enabled) {
     instructions += `\nResearch tools are enabled. Available roles: ${Object.entries(
       research.workers.roles,
@@ -563,7 +559,12 @@ export function buildContext(
     const full = path.join(session.workspace, 'history', 'input.full.txt');
     writePrivate(full, prompt);
     const marker = `Context exceeds the configured character budget. Read ${full} for the complete handoff and current input.\n`;
-    const budget = promptLimit - instructions.length - marker.length;
+    let budget = promptLimit - instructions.length - marker.length;
+    const cut = prompt.length - budget + EXCERPT_MARKER.length;
+    if (handoff && cut > handoff.workStart && cut < handoff.workEnd && prompt[cut - 1] !== '\n') {
+      // The final prompt cap may also cut the lead-in. Keep only whole work records here.
+      budget -= prompt.indexOf('\n', cut) + 1 - cut;
+    }
     prompt = marker + bounded(prompt, budget, true);
     store.event(session.id, null, 'context_excerpt', {
       file: full,
@@ -593,7 +594,7 @@ export function buildContext(
     resumeId: resume ? session.remote_id! : undefined,
     /** Lead-in for a native session started in place of a resumed one (agy, when the context
      * update is too big for a message). Shrinks to the given budget, keeping the newest messages. */
-    freshLeadIn: buildLeadIn,
+    freshLeadIn: (limitChars?: number) => buildLeadIn(limitChars).text,
     contextRefresh: {
       sources,
       snapshot,
