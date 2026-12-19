@@ -380,7 +380,7 @@ test('operator notices distinguish DM, guild and unavailable source conversation
     api.channels.set(
       '333333',
       kind === 'dm'
-        ? { type: ChannelType.DM }
+        ? { type: ChannelType.DM, recipient: { username: 'douz', globalName: 'Douz' } }
         : { type: ChannelType.GuildText, name: 'research', isThread: () => false },
     );
     if (kind === 'missing') api.channels.delete('333333');
@@ -393,7 +393,7 @@ test('operator notices distinguish DM, guild and unavailable source conversation
     assert.equal(api.sent[0]!.channel, f.session.channel_id);
     assert.match(text, /ID 333333/);
     assert.doesNotMatch(text, /<#|unknown/i);
-    if (kind === 'dm') assert.match(text, /direct message/);
+    if (kind === 'dm') assert.match(text, /direct message with Douz \(ID 333333\)/);
     if (kind === 'guild') assert.match(text, /Channel: #research/);
     api.channels.delete('333333');
     await sendDiscordDelivery(api.client, f.store, f.session.channel_id, row);
