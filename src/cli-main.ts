@@ -18,6 +18,9 @@ import {
   stateHome,
   loadEnv,
   takeDiscordToken,
+  takeSlackTokens,
+  configuredPlatforms,
+  mainChannelId,
   applyShellCpuCap,
   type Config,
 } from './config.js';
@@ -26,7 +29,9 @@ import { isDatabaseBusy } from './storage.js';
 import { Engine } from './engine.js';
 import { withShutdownDeadline } from './daemon-shutdown.js';
 import { Discord } from './discord.js';
-import { sessionStatus } from './chat.js';
+import { sessionStatus, type ChatPlatform } from './chat.js';
+import { Slack } from './slack.js';
+import { isSlackConversation } from './slack-ids.js';
 import { acquireLock } from './lock.js';
 import { AccountPool } from './accounts.js';
 import { accountEnvironment } from './providers.js';
@@ -499,11 +504,18 @@ export async function doctor(
     if (checks.some((c) => !c.ok)) process.exitCode = 1;
     return;
   }
-  checks.push({
-    check: 'Discord token',
-    ok: !!process.env[config.discord.tokenEnv],
-    detail: `environment variable ${config.discord.tokenEnv}`,
-  });
+  if (configuredPlatforms(config).includes('discord'))
+    checks.push({
+      check: 'Discord token',
+      ok: !!process.env[config.discord.tokenEnv],
+      detail: `environment variable ${config.discord.tokenEnv}`,
+    });
+  if (config.slack && configuredPlatforms(config).includes('slack'))
+    checks.push({
+      check: 'Slack tokens',
+      ok: !!process.env[config.slack.botTokenEnv] && !!process.env[config.slack.appTokenEnv],
+      detail: `environment variables ${config.slack.botTokenEnv} and ${config.slack.appTokenEnv}`,
+    });
   checks.push({
     check: 'SQLite',
     ok: store.get<{ integrity_check: string }>('PRAGMA integrity_check')?.integrity_check === 'ok',
@@ -597,11 +609,27 @@ async function start(config: Config, store: Store): Promise<void> {
     throw new Error(
       'Memory layout migration is required before starting. Back up state, then run clawstrum memory migrate --apply while the daemon is stopped; see docs/memory-lifecycle.md.',
     );
-  const token = takeDiscordToken(config);
+  const platforms = configuredPlatforms(config);
+  const useSlack = platforms.includes('slack');
+  const token = platforms.includes('discord') ? takeDiscordToken(config) : undefined;
+  const slackTokens = useSlack ? takeSlackTokens(config) : undefined;
   applyShellCpuCap(config);
   const unlock = acquireLock(store.home);
   const engine = new Engine(config, store);
-  const discord = new Discord(config, store, engine);
+  // With both platforms, each delivers only its own conversations' outbox.
+  const discord =
+    token === undefined
+      ? undefined
+      : new Discord(
+          config,
+          store,
+          engine,
+          useSlack ? { owns: (id) => !isSlackConversation(id) } : {},
+        );
+  const slack = useSlack ? new Slack(config, store, engine) : undefined;
+  const chats: ChatPlatform[] = [discord, slack].filter((c): c is Discord | Slack => !!c);
+  // The dashboard forum is a Discord feature.
+  const dashboardOn = () => !!discord && config.discord.dashboard.enabled;
   const profiler = new RuntimeProfiler(store);
   // New Discord channels in config.json take effect without a restart.
   const reloadChannels = channelReloader(store.home, config);
@@ -614,7 +642,7 @@ async function start(config: Config, store: Store): Promise<void> {
   let cleanupPromise: Promise<void> | undefined;
   const cleanup = () =>
     (cleanupPromise ??= withShutdownDeadline(async () => {
-      const results = await Promise.allSettled([engine.stop(), discord.close()]);
+      const results = await Promise.allSettled([engine.stop(), ...chats.map((c) => c.close())]);
       const errors = results.filter((r) => r.status === 'rejected').map((r) => r.reason);
       if (errors.length) throw new AggregateError(errors, 'Daemon cleanup failed');
     }));
@@ -623,9 +651,9 @@ async function start(config: Config, store: Store): Promise<void> {
   let nextDashboardWatch = 0;
   let dashboardStamps: DashboardStamps = {};
   const runDashboardSync = () => {
-    if (!config.discord.dashboard.enabled || dashboardBusy) return;
+    if (!dashboardOn() || dashboardBusy) return;
     dashboardBusy = true;
-    void syncDashboard(discord.client, store, config, store.home)
+    void syncDashboard(discord!.client, store, config, store.home)
       .catch((error) =>
         console.error(JSON.stringify({ event: 'dashboard_sync_error', error: String(error) })),
       )
@@ -637,7 +665,7 @@ async function start(config: Config, store: Store): Promise<void> {
   // Cheap per-tick check: stat (never read) every file a sync would render from, and run a sync
   // now when one changed, instead of waiting out the rest of syncIntervalMs.
   const runDashboardWatch = () => {
-    if (!config.discord.dashboard.enabled) return;
+    if (!dashboardOn()) return;
     const stamps = statDashboardFiles(dashboardWatchedFiles(store.home, config, store), store);
     const changed = dashboardStampsChanged(dashboardStamps, stamps);
     dashboardStamps = stamps;
@@ -646,16 +674,16 @@ async function start(config: Config, store: Store): Promise<void> {
   // dashboard_sync (mcp.ts) writes a request row; honor it even if the stat watch above finds
   // nothing changed on its own.
   const runPendingDashboardSyncRequest = () => {
-    if (!config.discord.dashboard.enabled || dashboardBusy || !readDashboardSyncRequest(store))
-      return;
+    if (!dashboardOn() || dashboardBusy || !readDashboardSyncRequest(store)) return;
     dashboardBusy = true;
-    void fulfillDashboardSyncRequest(discord.client, store, config, store.home).finally(() => {
+    void fulfillDashboardSyncRequest(discord!.client, store, config, store.home).finally(() => {
       dashboardBusy = false;
       nextDashboardSync = Date.now() + config.discord.dashboard.syncIntervalMs;
     });
   };
   try {
-    await discord.connect(token);
+    if (discord) await discord.connect(token!);
+    if (slack) await slack.connect(slackTokens!.botToken, slackTokens!.appToken);
     runDashboardSync();
     // Baseline the stamps against what the sync just started from, so the first watch tick does
     // not see every file as newly added and immediately trigger a redundant second sync.
@@ -674,9 +702,7 @@ async function start(config: Config, store: Store): Promise<void> {
       }
     try {
       if (ensureWelcome(store, config))
-        console.log(
-          JSON.stringify({ event: 'welcome_queued', channel: config.discord.channelIds[0] }),
-        );
+        console.log(JSON.stringify({ event: 'welcome_queued', channel: mainChannelId(config) }));
     } catch (error) {
       console.error(JSON.stringify({ event: 'welcome_failed', error: String(error) }));
     }
@@ -788,11 +814,12 @@ async function start(config: Config, store: Store): Promise<void> {
             );
           else stop(error);
         }
-        void discord
-          .tick()
-          .catch((error) =>
-            console.error(JSON.stringify({ event: 'delivery_tick_error', error: String(error) })),
-          );
+        for (const chat of chats)
+          void chat
+            .tick()
+            .catch((error) =>
+              console.error(JSON.stringify({ event: 'delivery_tick_error', error: String(error) })),
+            );
         // The dashboard is a convenience view. A locked or failing database read here must not
         // stop the daemon: a busy read in dashboardWatchedFiles once exited the process and
         // killed every running subagent.

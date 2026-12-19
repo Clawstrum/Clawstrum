@@ -13,6 +13,29 @@ export function safeName(name: string): string {
       .slice(-150) || 'attachment'
   );
 }
+const DISCORD_HOSTS = ['cdn.discordapp.com', 'media.discordapp.net'];
+/** Other chat platforms' file hosts, with the headers a download needs (such as a bearer token). */
+const sources = new Map<string, () => Record<string, string>>();
+/** Allow attachment downloads from `hostname` over https, sending `headers()` with each request. */
+export function registerAttachmentSource(
+  hostname: string,
+  headers: () => Record<string, string>,
+): void {
+  sources.set(hostname, headers);
+}
+function knownHost(hostname: string): boolean {
+  return DISCORD_HOSTS.includes(hostname) || sources.has(hostname);
+}
+/** Discord CDN requests go out exactly as before; a registered host gets its headers. */
+function withSourceHeaders<T extends object>(url: URL, options: T): T {
+  const headers = DISCORD_HOSTS.includes(url.hostname) ? undefined : sources.get(url.hostname)?.();
+  return headers ? { ...options, headers } : options;
+}
+function unknownHostMessage(): string {
+  return sources.size
+    ? 'Attachment URL must be a Discord CDN URL or a configured chat file host'
+    : 'Attachment URL must be a Discord CDN URL';
+}
 export async function downloadAttachments(
   store: Store,
   messages: Inbound[],
@@ -30,18 +53,15 @@ export async function downloadAttachments(
       for (const a of attachments) {
         if (a.path && fs.existsSync(a.path)) continue;
         let url = new URL(a.url);
-        if (
-          url.protocol !== 'https:' ||
-          !['cdn.discordapp.com', 'media.discordapp.net'].includes(url.hostname)
-        )
-          throw new Error('Attachment URL must be a Discord CDN URL');
+        if (url.protocol !== 'https:' || !knownHost(url.hostname))
+          throw new Error(unknownHostMessage());
         if (a.size > maxBytes)
           throw new Error(`Attachment ${a.name} exceeds the configured size limit`);
         const options = {
           redirect: 'error' as const,
           signal: AbortSignal.any([signal, AbortSignal.timeout(60000)]),
         };
-        let response = await fetch(url, options);
+        let response = await fetch(url, withSourceHeaders(url, options));
         signal.throwIfAborted();
         if ([401, 403, 404].includes(response.status) && refresh) {
           await response.body?.cancel();
@@ -49,13 +69,12 @@ export async function downloadAttachments(
           signal.throwIfAborted();
           if (fresh) {
             url = new URL(fresh);
-            if (
-              url.protocol !== 'https:' ||
-              !['cdn.discordapp.com', 'media.discordapp.net'].includes(url.hostname)
-            )
-              throw new Error('Refreshed attachment URL must be a Discord CDN URL');
+            if (url.protocol !== 'https:' || !knownHost(url.hostname))
+              throw new Error(
+                `Refreshed ${unknownHostMessage().replace(/^Attachment/, 'attachment')}`,
+              );
             a.url = fresh;
-            response = await fetch(url, options);
+            response = await fetch(url, withSourceHeaders(url, options));
             signal.throwIfAborted();
           }
         }

@@ -490,6 +490,8 @@ export interface DiscordOptions {
   testWebhook?: { id: string; channelId: string; guildId: string };
   /** Time limit for each Discord REST call made by message recovery and discovery. Default 30 s. */
   recoveryCallTimeoutMs?: number;
+  /** With another chat platform running, the conversations whose outbox Discord delivers. */
+  owns?: (channelId: string) => boolean;
 }
 export class Discord implements ChatPlatform {
   readonly platform = 'discord';
@@ -580,15 +582,18 @@ export class Discord implements ChatPlatform {
     };
     this.client.on(Events.ShardReady, recover);
     this.client.on(Events.ShardResume, recover);
-    this.delivery = new Delivery(store, (id, row) =>
-      sendDiscordDelivery(
-        this.client,
-        store,
-        id,
-        row,
-        this.config.discord.plainDashes,
-        this.config.discord.noticeChannelId,
-      ),
+    this.delivery = new Delivery(
+      store,
+      (id, row) =>
+        sendDiscordDelivery(
+          this.client,
+          store,
+          id,
+          row,
+          this.config.discord.plainDashes,
+          this.config.discord.noticeChannelId,
+        ),
+      options.owns,
     );
     this.client.on(Events.MessageCreate, (message) => {
       if (this.closing) return;

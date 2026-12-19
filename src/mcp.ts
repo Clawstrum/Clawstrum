@@ -18,7 +18,7 @@ import {
   MEMORY_SECTIONS,
   nestMemoryContent,
 } from './memory.js';
-import { configSchema, readConfig, type Config } from './config.js';
+import { configSchema, plainDashes, readConfig, type Config } from './config.js';
 import { writeDashboardSyncRequest, readDashboardSyncResult } from './dashboard.js';
 import { registerResearchTools } from './research/tools.js';
 import { registerWorkAloneTools } from './work-alone.js';
@@ -257,7 +257,7 @@ export function registerCoreTools(register: RegisterFn, ctx: CoreToolContext): v
         },
       },
       async ({ text, final, key }) => {
-        text = stripQuietMarker(normalizeMessageText(text, config.discord.plainDashes)).trim();
+        text = stripQuietMarker(normalizeMessageText(text, plainDashes(config))).trim();
         if (!text)
           return result({
             queued: false,
@@ -306,7 +306,7 @@ export function registerCoreTools(register: RegisterFn, ctx: CoreToolContext): v
         },
       },
       async ({ path: filename, caption, final, key }) => {
-        caption = normalizeMessageText(caption, config.discord.plainDashes);
+        caption = normalizeMessageText(caption, plainDashes(config));
         const source = path.resolve(session.workspace, filename);
         const refusal = sendFileRefusal(
           source,
