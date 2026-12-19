@@ -33,6 +33,10 @@ Guided first-time setup in 8 steps. Run it again to resume; finished steps are s
 
   --name NAME              Agent name (1 to 40 characters)
   --provider PROVIDER      Model provider: claude, codex or gemini
+  --platform PLATFORM      Chat platform: discord (default) or slack. With slack, --owner and
+                           --channel take Slack IDs (U... and C...)
+  --slack-bot-token-file FILE  Read the Slack bot token (xoxb-...) from FILE
+  --slack-app-token-file FILE  Read the Slack app-level token (xapp-...) from FILE
   --application-id ID      Discord Application ID; setup prints the invite link from it
   --token-file FILE        Read the Discord bot token from FILE
   --owner ID               Your Discord user ID
@@ -132,25 +136,29 @@ function onPath(executable: string): boolean {
   return false;
 }
 
-export function readEnvToken(file: string): string {
+export function readEnvToken(file: string, key = TOKEN_KEY): string {
   if (!fs.existsSync(file)) return '';
   // The last assignment wins, as in Node's process.loadEnvFile, which the daemon uses.
   let token = '';
   for (const line of fs.readFileSync(file, 'utf8').split(/\r?\n/)) {
-    const match = new RegExp(`^\\s*(?:export\\s+)?${TOKEN_KEY}\\s*=\\s*(.*)$`).exec(line);
+    const match = new RegExp(`^\\s*(?:export\\s+)?${key}\\s*=\\s*(.*)$`).exec(line);
     if (match) token = match[1]!.trim().replace(/^(["'])(.*)\1$/, '$2');
   }
   return token;
 }
 
-function writeEnvToken(file: string, token: string): void {
+function writeEnvToken(file: string, token: string, key = TOKEN_KEY): void {
   const lines = fs.existsSync(file)
     ? fs.readFileSync(file, 'utf8').replace(/\n$/, '').split('\n')
-    : ['# Discord bot token; do not commit this file.'];
-  const pattern = new RegExp(`^\\s*(?:export\\s+)?${TOKEN_KEY}\\s*=`);
+    : [
+        key === TOKEN_KEY
+          ? '# Discord bot token; do not commit this file.'
+          : '# Chat tokens; do not commit this file.',
+      ];
+  const pattern = new RegExp(`^\\s*(?:export\\s+)?${key}\\s*=`);
   const last = lines.findLastIndex((line) => pattern.test(line));
-  if (last >= 0) lines[last] = `${TOKEN_KEY}=${token}`;
-  else lines.push(`${TOKEN_KEY}=${token}`);
+  if (last >= 0) lines[last] = `${key}=${token}`;
+  else lines.push(`${key}=${token}`);
   // Exactly one token line, so no reader can pick up a stale one.
   const kept = lines.filter((line, index) => index >= last || !pattern.test(line));
   writePrivate(file, kept.join('\n') + '\n');
@@ -278,12 +286,14 @@ async function createConfig(
     applicationId?: string;
     hasSlurm: boolean;
     print: (line: string) => void;
+    platform?: 'discord' | 'slack';
   },
 ): Promise<void> {
   const { owner, guild, channel, provider, name, applicationId, hasSlurm, print } = options;
   await init(
     home,
     [
+      ...(options.platform === 'slack' ? ['--platform', 'slack'] : []),
       '--owner',
       owner,
       ...(guild ? ['--guild', guild] : []),
@@ -312,6 +322,46 @@ async function createConfig(
   }
   fs.rmSync(path.join(home, PROGRESS_FILE), { force: true });
   print(`Created ${home}`);
+}
+
+/** Which chat platform a config.json uses: Slack only when Slack is its sole platform. */
+function rawPlatform(raw: Record<string, any> | undefined): 'discord' | 'slack' | undefined {
+  if (!raw) return undefined;
+  const platforms: unknown = raw.platforms ?? (raw.discord ? undefined : raw.slack && ['slack']);
+  return Array.isArray(platforms) && platforms.includes('slack') && !platforms.includes('discord')
+    ? 'slack'
+    : 'discord';
+}
+
+const SLACK_BOT_KEY = 'SLACK_BOT_TOKEN';
+const SLACK_APP_KEY = 'SLACK_APP_TOKEN';
+const isSlackUser = (id: string) => /^[UW][A-Z0-9]{2,40}$/.test(id);
+const isSlackChannel = (id: string) => /^[CDG][A-Z0-9]{2,40}$/.test(id);
+const isSlackBotToken = (token: string) => /^xoxb-[A-Za-z0-9-]+$/.test(token);
+const isSlackAppToken = (token: string) => /^xapp-[A-Za-z0-9-]+$/.test(token);
+
+/** Step 8 for Slack: whether the bot token signs in, through Slack's auth.test. */
+async function slackLines(token: string, fetchImpl: typeof fetch): Promise<string[]> {
+  try {
+    const response = await fetchImpl('https://slack.com/api/auth.test', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(15000),
+    });
+    const body = (await response.json()) as {
+      ok?: boolean;
+      user?: string;
+      team?: string;
+      error?: string;
+    };
+    return body.ok
+      ? [`ok   Slack bot token: signed in as @${body.user} in ${body.team}`]
+      : [`FAIL Slack bot token: Slack answered ${body.error ?? `HTTP ${response.status}`}`];
+  } catch (error) {
+    return [
+      `WARN Slack bot token: not checked (${error instanceof Error ? error.message : String(error)})`,
+    ];
+  }
 }
 
 function doctorLine(c: DoctorCheck): string {
@@ -656,7 +706,10 @@ function finishMainChannel(
   const { guildId, restartNote, say } = options;
   const configFile = path.join(home, 'config.json');
   const current = readRawConfig(home)!;
-  const currentIds: string[] = current.discord.channelIds ?? [];
+  // A Slack-only setup keeps its channels in the slack section.
+  const platform = rawPlatform(current);
+  const section = platform === 'slack' ? current.slack : current.discord;
+  const currentIds: string[] = section.channelIds ?? [];
   const channelIds = [mainId, ...currentIds.filter((id) => id !== mainId)];
   const otherReview: string | undefined =
     current.review?.channelId && current.review.channelId !== mainId
@@ -665,12 +718,12 @@ function finishMainChannel(
   const changes: string[] = [];
   if (guildId && current.discord.guildId !== guildId) changes.push(`server ${guildId}`);
   if (channelIds.join() !== currentIds.join())
-    changes.push(`main channel ${mainId} first in discord.channelIds`);
+    changes.push(`main channel ${mainId} first in ${platform}.channelIds`);
   if (!otherReview && current.review?.channelId !== mainId)
     changes.push(`review.channelId ${mainId}`);
   if (changes.length) {
     if (guildId) current.discord.guildId = guildId;
-    current.discord.channelIds = channelIds;
+    section.channelIds = channelIds;
     if (!otherReview) current.review = { ...(current.review ?? {}), channelId: mainId };
     saveConfig(home, current);
     say(`Updated ${configFile}: ${changes.join(', ')}.`);
@@ -1107,7 +1160,12 @@ export async function setup(home: string, args: string[], io: SetupIO = {}): Pro
   const reconfigure = options.reconfigure === 'true' && !!raw;
   // Answers of a first run that stopped before config.json existed; deleted once it exists.
   const progressFile = path.join(home, PROGRESS_FILE);
-  let progress: { name?: string; provider?: string; applicationId?: string } = {};
+  let progress: {
+    name?: string;
+    provider?: string;
+    applicationId?: string;
+    platform?: 'discord' | 'slack';
+  } = {};
   try {
     if (!raw && fs.existsSync(progressFile))
       progress = JSON.parse(fs.readFileSync(progressFile, 'utf8'));
@@ -1224,144 +1282,142 @@ export async function setup(home: string, args: string[], io: SetupIO = {}): Pro
     }
   }
 
-  step(4, 'Discord application');
-  const existingToken = readEnvToken(envFile);
-  let applicationId: string | undefined = options['application-id'];
-  if (applicationId !== undefined && !isDiscordId(applicationId))
-    throw new Error('--application-id must be 17 to 20 digits');
-  if (existingToken && !applicationId) {
-    print('Already done: a bot token is saved, so the Discord application exists.');
-    const known: string | undefined = raw?.discord?.applicationId ?? progress.applicationId;
-    applicationId =
-      prompting && (reconfigure || (!raw && !known))
-        ? await askKeepId(
-            known
-              ? `Application ID [${known}] (Enter keeps it): `
-              : 'Application ID, from General Information (Enter skips it; setup uses it for the invite link and to tell it apart from your user ID): ',
-          )
-        : known;
-    applicationId ??= known;
-    if (applicationId) {
-      print('If the bot is not in your server yet, open this link and add it:');
-      print(inviteUrl(applicationId));
+  /** Steps 4 to 6 for Slack: the app, its two tokens, and the member and channel IDs. */
+  const slackSteps = async () => {
+    const savedBot = readEnvToken(envFile, SLACK_BOT_KEY);
+    const savedApp = readEnvToken(envFile, SLACK_APP_KEY);
+    if (savedBot && savedApp)
+      print('Already done: Slack tokens are saved, so the Slack app exists.');
+    else {
+      print(
+        '1. Open https://api.slack.com/apps, click Create New App, choose From a manifest, pick your workspace and paste the manifest from the Slack section of docs/setup.md.',
+      );
+      print(
+        `   Or choose From scratch, name it ${name}, turn on Socket Mode, and add the bot scopes and events listed there.`,
+      );
+      print(
+        '2. Under Basic Information, App-Level Tokens, generate a token with the connections:write scope. It starts with xapp-.',
+      );
+      print(
+        '3. Under Install App, install it to your workspace and copy the Bot User OAuth Token. It starts with xoxb-.',
+      );
+      print(`4. In Slack, add the bot to your channel: type /invite @${name} there.`);
     }
-  } else {
-    print('1. Open https://discord.com/developers/applications');
-    print(`2. Click New Application and name it ${name}.`);
-    print(
-      '3. On the Bot page, under Privileged Gateway Intents, turn on Message Content Intent and save. Without it, clawstrum start fails with "disallowed intents".',
-    );
-    print(
-      '4. On General Information, copy the Application ID. It is the same number as the OAuth2 "Client ID", not the Public Key.',
-    );
-    if (!applicationId && prompting) applicationId = await askId('Application ID: ', false);
-    if (applicationId) {
-      print('Open this link and add the bot to your server:');
-      print(inviteUrl(applicationId));
+
+    step(5, 'Slack tokens');
+    const botFile = options['slack-bot-token-file'];
+    const appFile = options['slack-app-token-file'];
+    if (botFile || appFile) {
+      if (!botFile || !appFile)
+        throw new Error('Pass both --slack-bot-token-file and --slack-app-token-file');
+      const bot = fs.readFileSync(botFile, 'utf8').trim();
+      const app = fs.readFileSync(appFile, 'utf8').trim();
+      if (!isSlackBotToken(bot))
+        throw new Error(`The token in ${botFile} does not look like a Slack bot token (xoxb-)`);
+      if (!isSlackAppToken(app))
+        throw new Error(
+          `The token in ${appFile} does not look like a Slack app-level token (xapp-)`,
+        );
+      writeEnvToken(envFile, bot, SLACK_BOT_KEY);
+      writeEnvToken(envFile, app, SLACK_APP_KEY);
+      print(`Saved the Slack tokens to ${envFile}`);
+    } else if (savedBot && savedApp && (await yesNo('Keep the existing Slack tokens?'))) {
+      print(`Keeping the Slack tokens already in ${envFile}`);
     } else {
-      print('No --application-id given, so no invite link. Pass it to print the link.');
-    }
-  }
-  if (applicationId && !raw) remember({ applicationId });
-  if (applicationId && raw && raw.discord?.applicationId !== applicationId) {
-    patchConfig(home, (r) => {
-      r.discord.applicationId = applicationId;
-    });
-    raw = readRawConfig(home);
-  }
-
-  step(5, 'Bot token');
-  if (options['token-file']) {
-    const token = fs.readFileSync(options['token-file'], 'utf8').trim();
-    if (!isTokenShape(token))
-      throw new Error(
-        `The token in ${options['token-file']} does not look like a Discord bot token`,
-      );
-    writeEnvToken(envFile, token);
-    print(`Saved the token from ${options['token-file']} to ${envFile}`);
-  } else if (existingToken && (await yesNo('Keep the existing token?'))) {
-    print(`Keeping the token already in ${envFile}`);
-  } else {
-    if (!prompting) throw missing('--token-file', 'the Discord bot token');
-    print('On the Bot page of your application, click Reset Token and copy the new token.');
-    print('Reset Token stops any bot already running on the old token.');
-    print('It is not shown while you type or paste it.');
-    for (;;) {
-      const token = await askSecret('Bot token: ');
-      if (isTokenShape(token)) {
-        writeEnvToken(envFile, token);
-        print(`Saved the token to ${envFile}`);
-        break;
+      if (!prompting)
+        throw missing('--slack-bot-token-file and --slack-app-token-file', 'the Slack tokens');
+      print('They are not shown while you type or paste them.');
+      for (;;) {
+        const bot = await askSecret('Bot User OAuth Token (xoxb-...): ');
+        if (isSlackBotToken(bot)) {
+          writeEnvToken(envFile, bot, SLACK_BOT_KEY);
+          break;
+        }
+        print('That does not look like a Slack bot token (it starts with xoxb-). Try again.');
       }
-      print('That does not look like a bot token (three parts separated by dots). Try again.');
+      for (;;) {
+        const app = await askSecret('App-level token (xapp-...): ');
+        if (isSlackAppToken(app)) {
+          writeEnvToken(envFile, app, SLACK_APP_KEY);
+          break;
+        }
+        print('That does not look like an app-level token (it starts with xapp-). Try again.');
+      }
+      print(`Saved the Slack tokens to ${envFile}`);
     }
-  }
 
-  step(6, 'Discord IDs');
-  const configFile = path.join(home, 'config.json');
-  if (raw && !reconfigure) {
-    print(`Already done: ${configFile} exists; not running init again.`);
-    print('To change the name, provider or Discord IDs: clawstrum setup --reconfigure');
-  } else {
-    let owner = flagId('owner');
-    let guild = flagId('guild');
-    let channel = flagId('channel');
-    if (isApplicationId(owner)) throw new Error(`--owner: ${applicationIdIsNotOwner}`);
-    const currentOwner: string | undefined = raw?.discord?.ownerIds?.[0];
-    const currentChannels: string[] = raw?.discord?.channelIds ?? [];
-    // The main channel is first; a separate review channel, if any, is listed after it.
-    const currentChannel: string | undefined = currentChannels[0];
-    if (!owner && !prompting && !reconfigure) throw missing('--owner', 'your Discord user ID');
-    if (prompting && (!owner || options.guild === undefined || options.channel === undefined)) {
-      print(
-        'Turn on Developer Mode: User Settings (gear icon) > Advanced (under App Settings) > Developer Mode.',
-      );
-      print(
-        'To copy your user ID, right-click your name in the member list or on one of your messages (on a phone, long-press) and choose Copy User ID.',
-      );
-      print('Right-click a server icon or a channel name the same way to copy its ID.');
+    step(6, 'Slack IDs');
+    const configFile = path.join(home, 'config.json');
+    if (raw && !reconfigure) {
+      print(`Already done: ${configFile} exists; not running init again.`);
+      print('To change the name, provider or Slack IDs: clawstrum setup --reconfigure');
+      return;
     }
-    // On --reconfigure every question shows the current value as [X], Enter keeps it, "none" clears a server or channel.
-    const currentGuild: string | undefined = raw?.discord?.guildId;
-    if (!owner && prompting)
-      owner = await askOwner(
-        `Your Discord user ID${reconfigure && currentOwner ? ` [${currentOwner}] (Enter keeps it)` : ''}: `,
-        reconfigure ? currentOwner : undefined,
+    let owner = options.owner;
+    let channel = options.channel;
+    if (owner !== undefined && !isSlackUser(owner))
+      throw new Error('--owner must be a Slack member ID such as U0123ABCD');
+    if (channel && !isSlackChannel(channel))
+      throw new Error('--channel must be a Slack channel ID such as C0123ABCD');
+    const currentOwner: string | undefined = raw?.slack?.ownerIds?.[0];
+    const currentChannels: string[] = raw?.slack?.channelIds ?? [];
+    const currentChannel: string | undefined = currentChannels[0];
+    if (!owner && !prompting && !reconfigure) throw missing('--owner', 'your Slack member ID');
+    if (prompting && (!owner || options.channel === undefined)) {
+      print(
+        'Your member ID: click your profile picture, then Profile, then the three dots, then Copy member ID.',
       );
-    const askGuild = prompting && options.guild === undefined;
+      print(
+        'A channel ID: click the channel name at the top of the channel; the ID (starting with C) is at the bottom.',
+      );
+    }
+    /** Enter keeps `keep`; with `optional`, blank or "none" leaves it empty. */
+    const askSlackId = async (
+      prompt: string,
+      valid: (id: string) => boolean,
+      keep: string | undefined,
+      optional: boolean,
+    ): Promise<string | undefined> => {
+      for (;;) {
+        const answer = (await ask(prompt)).trim();
+        if (!answer && keep) return keep;
+        if (optional && (!answer || /^none$/i.test(answer))) return undefined;
+        if (valid(answer)) return answer;
+        print(
+          'That does not look like a Slack ID (capital letters and digits, such as U0123ABCD or C0123ABCD). Try again.',
+        );
+      }
+    };
+    const keepOwner = reconfigure ? currentOwner : undefined;
+    const keepChannel = reconfigure ? currentChannel : undefined;
+    if (!owner && prompting)
+      owner = await askSlackId(
+        `Your Slack member ID${keepOwner ? ` [${keepOwner}] (Enter keeps it)` : ''}: `,
+        isSlackUser,
+        keepOwner,
+        false,
+      );
     const askChannel = prompting && options.channel === undefined;
-    if (askGuild)
-      guild =
-        reconfigure && currentGuild
-          ? await askKeepId(
-              `Server ID [${currentGuild}] (Enter keeps it; none = direct messages only): `,
-              currentGuild,
-            )
-          : await askId(
-              'Server ID (blank = direct messages only; the bot still has to be in a server you are in): ',
-              true,
-            );
     if (askChannel)
-      channel =
-        reconfigure && currentChannel
-          ? await askKeepId(
-              `Channel ID [${currentChannel}] (Enter keeps it; none = no channel): `,
-              currentChannel,
-            )
-          : await askId('Channel ID (blank for DMs only): ', true);
+      channel = await askSlackId(
+        keepChannel
+          ? `Slack channel ID [${keepChannel}] (Enter keeps it; none = no channel): `
+          : 'Slack channel ID (blank = direct messages only): ',
+        isSlackChannel,
+        keepChannel,
+        true,
+      );
     if (reconfigure) {
       let reviewMoved = false;
       patchConfig(home, (r) => {
         if (owner)
-          r.discord.ownerIds = [
+          r.slack.ownerIds = [
             owner,
-            ...(r.discord.ownerIds ?? []).slice(1).filter((id: string) => id !== owner),
+            ...(r.slack.ownerIds ?? []).slice(1).filter((id: string) => id !== owner),
           ];
-        if (guild) r.discord.guildId = guild;
-        else if (askGuild) delete r.discord.guildId;
         if ((channel || askChannel) && channel !== currentChannel) {
           const rest = currentChannels.filter((c) => c !== currentChannel && c !== channel);
-          r.discord.channelIds = channel ? [channel, ...rest] : rest;
+          r.slack.channelIds = channel ? [channel, ...rest] : rest;
           // A review in the old main channel moves with it; config.json requires it to be listed.
           if (currentChannel && r.review?.channelId === currentChannel) {
             if (channel) r.review.channelId = channel;
@@ -1370,7 +1426,6 @@ export async function setup(home: string, args: string[], io: SetupIO = {}): Pro
           }
         }
       });
-      // Otherwise the old channel's review task stays active and keeps running there every night.
       if (reviewMoved && currentChannel) {
         const store = new Store(home);
         try {
@@ -1386,20 +1441,227 @@ export async function setup(home: string, args: string[], io: SetupIO = {}): Pro
       print('Restart the agent if it is running, so it reads the new settings.');
       if (channel && channel !== currentChannel)
         finishMainChannel(home, channel, { restartNote: false, say: print });
+      return;
+    }
+    await createConfig(home, {
+      platform: 'slack',
+      owner: owner!,
+      channel,
+      provider: provider!,
+      name,
+      hasSlurm,
+      print,
+    });
+    if (channel) finishMainChannel(home, channel, { restartNote: false, say: print });
+  };
+
+  let applicationId: string | undefined;
+  step(4, 'Chat platform and app');
+  // The platform comes first; Discord's own steps 4 to 6 follow unchanged.
+  const configuredPlatform = rawPlatform(raw);
+  let platform: 'discord' | 'slack';
+  if (options.platform !== undefined) {
+    if (options.platform !== 'discord' && options.platform !== 'slack')
+      throw new Error('--platform must be discord or slack');
+    if (configuredPlatform && options.platform !== configuredPlatform)
+      throw new Error(
+        `config.json already uses ${configuredPlatform}; edit config.json to change the chat platform`,
+      );
+    platform = options.platform;
+  } else if (configuredPlatform) platform = configuredPlatform;
+  else if (progress.platform) platform = progress.platform;
+  else if (!prompting || readEnvToken(envFile) || progress.applicationId) platform = 'discord';
+  else
+    for (;;) {
+      const answer =
+        (await ask('Where should your agent live? discord or slack [discord]: ')).toLowerCase() ||
+        'discord';
+      if (answer === 'discord' || answer === 'slack') {
+        platform = answer;
+        break;
+      }
+      print('Please type discord or slack.');
+    }
+  print(`Using ${platform === 'slack' ? 'Slack' : 'Discord'}`);
+  remember({ platform });
+  if (platform === 'discord') {
+    const existingToken = readEnvToken(envFile);
+    applicationId = options['application-id'];
+    if (applicationId !== undefined && !isDiscordId(applicationId))
+      throw new Error('--application-id must be 17 to 20 digits');
+    if (existingToken && !applicationId) {
+      print('Already done: a bot token is saved, so the Discord application exists.');
+      const known: string | undefined = raw?.discord?.applicationId ?? progress.applicationId;
+      applicationId =
+        prompting && (reconfigure || (!raw && !known))
+          ? await askKeepId(
+              known
+                ? `Application ID [${known}] (Enter keeps it): `
+                : 'Application ID, from General Information (Enter skips it; setup uses it for the invite link and to tell it apart from your user ID): ',
+            )
+          : known;
+      applicationId ??= known;
+      if (applicationId) {
+        print('If the bot is not in your server yet, open this link and add it:');
+        print(inviteUrl(applicationId));
+      }
     } else {
-      await createConfig(home, {
-        owner: owner!,
-        guild,
-        channel,
-        provider: provider!,
-        name,
-        applicationId,
-        hasSlurm,
-        print,
+      print('1. Open https://discord.com/developers/applications');
+      print(`2. Click New Application and name it ${name}.`);
+      print(
+        '3. On the Bot page, under Privileged Gateway Intents, turn on Message Content Intent and save. Without it, clawstrum start fails with "disallowed intents".',
+      );
+      print(
+        '4. On General Information, copy the Application ID. It is the same number as the OAuth2 "Client ID", not the Public Key.',
+      );
+      if (!applicationId && prompting) applicationId = await askId('Application ID: ', false);
+      if (applicationId) {
+        print('Open this link and add the bot to your server:');
+        print(inviteUrl(applicationId));
+      } else {
+        print('No --application-id given, so no invite link. Pass it to print the link.');
+      }
+    }
+    if (applicationId && !raw) remember({ applicationId });
+    if (applicationId && raw && raw.discord?.applicationId !== applicationId) {
+      patchConfig(home, (r) => {
+        r.discord.applicationId = applicationId;
       });
-      if (channel) finishMainChannel(home, channel, { restartNote: false, say: print });
+      raw = readRawConfig(home);
+    }
+
+    step(5, 'Bot token');
+    if (options['token-file']) {
+      const token = fs.readFileSync(options['token-file'], 'utf8').trim();
+      if (!isTokenShape(token))
+        throw new Error(
+          `The token in ${options['token-file']} does not look like a Discord bot token`,
+        );
+      writeEnvToken(envFile, token);
+      print(`Saved the token from ${options['token-file']} to ${envFile}`);
+    } else if (existingToken && (await yesNo('Keep the existing token?'))) {
+      print(`Keeping the token already in ${envFile}`);
+    } else {
+      if (!prompting) throw missing('--token-file', 'the Discord bot token');
+      print('On the Bot page of your application, click Reset Token and copy the new token.');
+      print('Reset Token stops any bot already running on the old token.');
+      print('It is not shown while you type or paste it.');
+      for (;;) {
+        const token = await askSecret('Bot token: ');
+        if (isTokenShape(token)) {
+          writeEnvToken(envFile, token);
+          print(`Saved the token to ${envFile}`);
+          break;
+        }
+        print('That does not look like a bot token (three parts separated by dots). Try again.');
+      }
+    }
+
+    step(6, 'Discord IDs');
+    const configFile = path.join(home, 'config.json');
+    if (raw && !reconfigure) {
+      print(`Already done: ${configFile} exists; not running init again.`);
+      print('To change the name, provider or Discord IDs: clawstrum setup --reconfigure');
+    } else {
+      let owner = flagId('owner');
+      let guild = flagId('guild');
+      let channel = flagId('channel');
+      if (isApplicationId(owner)) throw new Error(`--owner: ${applicationIdIsNotOwner}`);
+      const currentOwner: string | undefined = raw?.discord?.ownerIds?.[0];
+      const currentChannels: string[] = raw?.discord?.channelIds ?? [];
+      // The main channel is first; a separate review channel, if any, is listed after it.
+      const currentChannel: string | undefined = currentChannels[0];
+      if (!owner && !prompting && !reconfigure) throw missing('--owner', 'your Discord user ID');
+      if (prompting && (!owner || options.guild === undefined || options.channel === undefined)) {
+        print(
+          'Turn on Developer Mode: User Settings (gear icon) > Advanced (under App Settings) > Developer Mode.',
+        );
+        print(
+          'To copy your user ID, right-click your name in the member list or on one of your messages (on a phone, long-press) and choose Copy User ID.',
+        );
+        print('Right-click a server icon or a channel name the same way to copy its ID.');
+      }
+      // On --reconfigure every question shows the current value as [X], Enter keeps it, "none" clears a server or channel.
+      const currentGuild: string | undefined = raw?.discord?.guildId;
+      if (!owner && prompting)
+        owner = await askOwner(
+          `Your Discord user ID${reconfigure && currentOwner ? ` [${currentOwner}] (Enter keeps it)` : ''}: `,
+          reconfigure ? currentOwner : undefined,
+        );
+      const askGuild = prompting && options.guild === undefined;
+      const askChannel = prompting && options.channel === undefined;
+      if (askGuild)
+        guild =
+          reconfigure && currentGuild
+            ? await askKeepId(
+                `Server ID [${currentGuild}] (Enter keeps it; none = direct messages only): `,
+                currentGuild,
+              )
+            : await askId(
+                'Server ID (blank = direct messages only; the bot still has to be in a server you are in): ',
+                true,
+              );
+      if (askChannel)
+        channel =
+          reconfigure && currentChannel
+            ? await askKeepId(
+                `Channel ID [${currentChannel}] (Enter keeps it; none = no channel): `,
+                currentChannel,
+              )
+            : await askId('Channel ID (blank for DMs only): ', true);
+      if (reconfigure) {
+        let reviewMoved = false;
+        patchConfig(home, (r) => {
+          if (owner)
+            r.discord.ownerIds = [
+              owner,
+              ...(r.discord.ownerIds ?? []).slice(1).filter((id: string) => id !== owner),
+            ];
+          if (guild) r.discord.guildId = guild;
+          else if (askGuild) delete r.discord.guildId;
+          if ((channel || askChannel) && channel !== currentChannel) {
+            const rest = currentChannels.filter((c) => c !== currentChannel && c !== channel);
+            r.discord.channelIds = channel ? [channel, ...rest] : rest;
+            // A review in the old main channel moves with it; config.json requires it to be listed.
+            if (currentChannel && r.review?.channelId === currentChannel) {
+              if (channel) r.review.channelId = channel;
+              else delete r.review.channelId;
+              reviewMoved = true;
+            }
+          }
+        });
+        // Otherwise the old channel's review task stays active and keeps running there every night.
+        if (reviewMoved && currentChannel) {
+          const store = new Store(home);
+          try {
+            store.exec(
+              "UPDATE tasks SET status='cancelled' WHERE id=?",
+              reviewTaskId(currentChannel),
+            );
+          } finally {
+            store.close();
+          }
+        }
+        print(`Updated ${configFile}; everything else in it is unchanged.`);
+        print('Restart the agent if it is running, so it reads the new settings.');
+        if (channel && channel !== currentChannel)
+          finishMainChannel(home, channel, { restartNote: false, say: print });
+      } else {
+        await createConfig(home, {
+          owner: owner!,
+          guild,
+          channel,
+          provider: provider!,
+          name,
+          applicationId,
+          hasSlurm,
+          print,
+        });
+        if (channel) finishMainChannel(home, channel, { restartNote: false, say: print });
+      }
     }
   }
+  if (platform === 'slack') await slackSteps();
 
   step(7, 'Log in');
   const config = readConfig(home);
@@ -1453,9 +1715,15 @@ export async function setup(home: string, args: string[], io: SetupIO = {}): Pro
     print(doctorLine(c));
     if (!c.ok && !c.warn) failed = true;
   }
-  const token = readEnvToken(envFile);
+  const token = platform === 'discord' ? readEnvToken(envFile) : '';
   if (token)
     for (const line of await discordLines(token, config, io.fetch ?? fetch)) {
+      if (line.startsWith('FAIL')) failed = true;
+      print(line);
+    }
+  const slackToken = platform === 'slack' ? readEnvToken(envFile, SLACK_BOT_KEY) : '';
+  if (slackToken)
+    for (const line of await slackLines(slackToken, io.fetch ?? fetch)) {
       if (line.startsWith('FAIL')) failed = true;
       print(line);
     }

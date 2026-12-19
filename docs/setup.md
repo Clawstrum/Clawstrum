@@ -21,7 +21,7 @@ clawstrum setup
 
 `npm link` puts `clawstrum` on your PATH, running this folder, so the agent can later change its own code here ([customizing](customize.md)). Keep the folder in place. `npm ci` must install optional packages, because they hold the Claude and Codex programs. Antigravity CLI (`agy`) for Gemini is installed separately. See [subscriptions](subscriptions.md#gemini).
 
-`clawstrum setup` checks Node, SQLite and the optional `pdftotext` and `sbatch`, then asks for the agent name and provider, takes you through the Discord application and invite link, the bot token and your Discord IDs, signs you in and runs `doctor`. Run it again to resume. If you give a channel, it becomes the main channel and gets the nightly self-review. With a saved token, the last step asks Discord whether the token works and the bot can see your server and channel. Without `sbatch`, a new `config.json` gets `research.slurm.enabled: false`.
+`clawstrum setup` checks Node, SQLite and the optional `pdftotext` and `sbatch`, then asks for the agent name and provider. Step 4 asks whether the agent lives in Discord (the default) or Slack; the [Slack app](#slack-app) section below covers Slack. For Discord it takes you through the Discord application and invite link, the bot token and your Discord IDs, signs you in and runs `doctor`. Run it again to resume. If you give a channel, it becomes the main channel and gets the nightly self-review. With a saved token, the last step asks Discord whether the token works and the bot can see your server and channel. Without `sbatch`, a new `config.json` gets `research.slurm.enabled: false`.
 
 To change the name, provider or Discord IDs later, run `clawstrum setup --reconfigure`. Each question shows the current value in brackets, and Enter keeps it.
 
@@ -52,6 +52,55 @@ clawstrum init --provider codex \
 
 Clawstrum connects to Discord's gateway and needs no public webhook endpoint. Discord's API calls a server a guild. Leave out server and channel to use direct messages only. The bot still has to be in a server you're in. `init` keeps an existing `AGENTS.md` and `.env`.
 
+### Slack app
+
+Clawstrum connects to Slack in Socket Mode, so it needs no public URL either. It needs two tokens: a bot token (`xoxb-`) and an app-level token (`xapp-`).
+
+1. Open [api.slack.com/apps](https://api.slack.com/apps), click Create New App, choose From a manifest, pick your workspace and paste the manifest below. Change both names if you like.
+2. Under Basic Information, App-Level Tokens, generate a token with the `connections:write` scope. This is the `xapp-` token.
+3. Under Install App, install the app to your workspace and copy the Bot User OAuth Token. This is the `xoxb-` token.
+4. In each channel the agent should use, type `/invite @NAME`. A bot reads only channels it is a member of.
+5. Copy your member ID (your profile, the three dots, Copy member ID) and the channel ID (click the channel name; the ID starting with `C` is at the bottom).
+6. Run `clawstrum setup` and answer `slack` in step 4, or use `clawstrum init --platform slack --owner U... --channel C...` and put both tokens in the generated `.env` as `SLACK_BOT_TOKEN` and `SLACK_APP_TOKEN`.
+
+```yaml
+display_information:
+  name: Clawstrum
+features:
+  bot_user:
+    display_name: Clawstrum
+    always_online: true
+  slash_commands:
+    - command: /clawstrum
+      description: Control this Clawstrum conversation
+      usage_hint: status | accounts | tasks | switch ACCOUNT [MODEL] | stop | reset | resume
+oauth_config:
+  scopes:
+    bot:
+      - chat:write
+      - channels:history
+      - groups:history
+      - im:history
+      - channels:read
+      - groups:read
+      - users:read
+      - files:read
+      - files:write
+      - reactions:write
+      - commands
+settings:
+  event_subscriptions:
+    bot_events:
+      - message.channels
+      - message.groups
+      - message.im
+  socket_mode_enabled: true
+```
+
+The required scopes are `chat:write`, `channels:history`, `groups:history`, `im:history`, `channels:read`, `groups:read`, `users:read`, `files:read` and `files:write`, with the events `message.channels`, `message.groups` and `message.im`. `reactions:write` lets the agent mark a message as seen (👀, or 📨 when it steers a running turn); without it that mark is skipped. `commands` and the slash command are optional: `!clawstrum status` typed as a message works without them.
+
+What carries over from Discord: missed messages are recovered after a restart from a saved position per conversation, a thread is its own conversation that reads its channel's workspace, a message sent during a running turn steers it, files and voice notes are downloaded (voice notes are transcribed when voice is on), spoken replies are uploaded as audio files, and in a channel shared with another bot only messages that name this one start a turn. Slack has no typing indicator for bots, and the [dashboard](configuration.md#discord) forum is Discord only. Slack advises against messages over 4,000 characters, so long replies are split at 3,500.
+
 ### Provider sign-in and start
 
 ```sh
@@ -75,7 +124,7 @@ On Linux with systemd, install the unit from `clawstrum service`. On macOS or a 
 
 ## Senders and channels
 
-By default the agent answers only owners, in configured channels, their threads and DMs. Each thread is its own conversation. Bots, including itself, are ignored. `discord.allowAllSenders: true` admits anyone there (set `discord.allowDMs: false` to keep them out of DMs), and `discord.respondToBots: true` admits other bots. Controls stay owner-only. Add owners and channels as arrays in `config.json`. `!clawstrum status` works before the slash command has spread through Discord.
+By default the agent answers only owners, in configured channels, their threads and DMs. On Slack the same rules use the `slack` section: `slack.ownerIds` are member IDs and `slack.channelIds` channel IDs. Each thread is its own conversation. Bots, including itself, are ignored. `discord.allowAllSenders: true` admits anyone there (set `discord.allowDMs: false` to keep them out of DMs), and `discord.respondToBots: true` admits other bots. Controls stay owner-only. Add owners and channels as arrays in `config.json`. `!clawstrum status` works before the slash command has spread through Discord.
 
 With Read Message History, Clawstrum catches up on missed messages at startup, on reconnect and in periodic sweeps, at most 1,000 per channel per sweep. A new conversation reads back 24 hours.
 

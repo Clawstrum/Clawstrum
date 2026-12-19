@@ -15,7 +15,8 @@ Clawstrum reads `config.json` from `CLAWSTRUM_HOME` (default `~/.clawstrum`). `c
 
 - `version` is `1` and required.
 - `name` is the agent name, `Clawstrum` by default. It shows in logs and the dashboard. In a channel with another bot, a message naming it counts as addressed to it.
-- `discord` and `accounts` are required. Both are below, with `review`, `runtime`, `voice`, `workAlone` and `sandbox`.
+- `accounts` is required, and so is `discord` unless the agent runs on Slack only. Both are below, with `platforms`, `slack`, `review`, `runtime`, `voice`, `workAlone` and `sandbox`.
+- `platforms` lists the chat apps the daemon starts: `["discord"]`, `["slack"]` or both. Without it only Discord starts, as before Slack support, unless the file has a `slack` section and no `discord` section, which means Slack only. With both, each delivers only its own conversations.
 - `research` is in [research configuration](research.md#configuration-reference), `groups` in [channel groups](groups.md), and `decisions` (Jev or OpenRouter) in [Jev](jev.md#configuration).
 - `mcpServers` adds stdio MCP servers for the lead agent by name, each `{command, args=[], env={}}`, default `{}`. Names match `[A-Za-z0-9_-]+`, and `clawstrum` is reserved.
 
@@ -45,6 +46,27 @@ An ID is 5 to 25 digits.
 | `discord.dashboard.syncIntervalMs`  | `600000`            | Full sync interval, 60000 to 86400000                                                             |
 | `discord.dashboard.watchIntervalMs` | `60000`             | Changed-file check interval, 10000 to 86400000                                                    |
 | `discord.dashboard.viewerIds`       | unset               | Who sees the forum. Unset means every owner                                                       |
+
+## Slack
+
+Used when `platforms` includes `slack`. Member IDs start with `U` or `W`, channel IDs with `C`, `G` (private) or `D` (direct message). A thread's conversation is `CHANNEL-THREAD_TS`. See [setup](setup.md#slack-app) for the app and its scopes.
+
+| Field                             | Default            | Meaning                                                                                        |
+| --------------------------------- | ------------------ | ---------------------------------------------------------------------------------------------- |
+| `slack.botTokenEnv`               | `SLACK_BOT_TOKEN`  | Variable that holds the bot token (`xoxb-`)                                                    |
+| `slack.appTokenEnv`               | `SLACK_APP_TOKEN`  | Variable that holds the app-level token (`xapp-`) Socket Mode connects with                    |
+| `slack.ownerIds`                  | required, nonempty | Owners' member IDs                                                                             |
+| `slack.channelIds`                | `[]`               | Channels the agent answers in, with their threads. The bot must be a member                    |
+| `slack.noticeChannelId`           | unset              | Channel for quota warnings and account and model switches, when Discord has none               |
+| `slack.plainDashes`               | `true`             | As `discord.plainDashes`, when Slack is the only platform                                      |
+| `slack.allowDMs`                  | `true`             | Accept direct messages from allowed senders                                                    |
+| `slack.newConversationLookbackMs` | `86400000`         | How far back a newly registered conversation reads                                             |
+| `slack.allowAllSenders`           | `false`            | Accept input from non-owners. Controls stay owner-only                                         |
+| `slack.respondToBots`             | `false`            | Accept other bots that pass the sender and channel rules                                       |
+| `slack.mentionOnlyWithBots`       | `true`             | Where another bot also answers, keep messages not addressed to this agent as context           |
+| `slack.recoveryIntervalMs`        | `300000`           | How often to re-read conversations for messages Socket Mode did not deliver, 60000 to 86400000 |
+
+The daemon applies `slack.channelIds` within a few seconds, like `discord.channelIds`. With Slack as the only platform, the first entry of `slack.channelIds` is the main channel. `review.channelId` may name a Slack channel listed there.
 
 ## Self-review
 

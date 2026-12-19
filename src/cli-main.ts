@@ -107,9 +107,10 @@ import {
 
 const HELP = `Clawstrum 0.1.0
 
-clawstrum setup                  Guided first-time setup: Discord bot, token, IDs, login
+clawstrum setup                  Guided first-time setup: Discord or Slack app, tokens, IDs, login
 clawstrum --version              Print the version
 clawstrum init [--provider codex|claude|gemini --owner ID --channel ID --guild ID]
+    [--platform slack]  Slack instead of Discord: --owner and --channel take Slack IDs
     [--review-channel ID --review-at HH:MM]  Recommended: a quiet channel for a nightly self-review
 clawstrum doctor [--notify]
 clawstrum research enable [--email CONTACT] [--slurm]
@@ -340,7 +341,15 @@ export async function init(home: string, args: string[], io: InitIO = {}): Promi
   const reviewAt = options['review-at'] || '03:00';
   const isInteractive = io.isInteractive ?? !!process.stdin.isTTY;
   const ask = io.ask ?? defaultAsk;
-  if (!owner && isInteractive) {
+  const slack = options.platform === 'slack';
+  if (options.platform !== undefined && !['discord', 'slack'].includes(options.platform))
+    throw new Error('--platform must be discord or slack');
+  if (slack && !owner && isInteractive) {
+    owner = await ask('Your Slack member ID: ');
+    channel = (await ask('Slack channel ID (blank for direct messages only): ')) || undefined;
+    provider = (await ask('Provider [codex/claude/gemini, default codex]: ')) || 'codex';
+  }
+  if (!slack && !owner && isInteractive) {
     owner = await ask('Your Discord user ID: ');
     guild = (await ask('Discord server ID (blank for DMs only): ')) || undefined;
     channel = (await ask('Discord channel ID (blank for DMs only): ')) || undefined;
@@ -349,21 +358,32 @@ export async function init(home: string, args: string[], io: InitIO = {}): Promi
   if (!reviewChannel && isInteractive)
     reviewChannel =
       (await ask(
-        'Discord channel ID for a nightly self-review of how the agent behaved (blank to skip): ',
+        `${slack ? 'Slack' : 'Discord'} channel ID for a nightly self-review of how the agent behaved (blank to skip): `,
       )) || undefined;
   const channelIds = channel ? [channel] : [];
   if (reviewChannel && !channelIds.includes(reviewChannel)) channelIds.push(reviewChannel);
   const config = configSchema.parse({
     version: 1,
-    discord: {
-      ownerIds: [required(owner, 'Pass --owner YOUR_DISCORD_USER_ID')],
-      guildId: guild,
-      channelIds,
-    },
+    ...(slack
+      ? {
+          platforms: ['slack'],
+          slack: {
+            ownerIds: [required(owner, 'Pass --owner YOUR_SLACK_MEMBER_ID')],
+            channelIds,
+          },
+        }
+      : {
+          discord: {
+            ownerIds: [required(owner, 'Pass --owner YOUR_DISCORD_USER_ID')],
+            guildId: guild,
+            channelIds,
+          },
+        }),
     ...(reviewChannel ? { review: { channelId: reviewChannel, at: reviewAt } } : {}),
     accounts: [{ id: 'main', provider, home: `accounts/main/${provider}` }],
   });
-  saveConfig(home, config);
+  // Parsing fills an empty discord section for a Slack-only config; the file does not need it.
+  saveConfig(home, slack ? { ...config, discord: undefined } : config);
   if (!fs.existsSync(path.join(home, 'AGENTS.md'))) {
     const legacy = ['SELF.md', 'CLAUDE.md']
       .map((name) => path.join(home, name))
@@ -382,7 +402,9 @@ export async function init(home: string, args: string[], io: InitIO = {}): Promi
   if (!fs.existsSync(path.join(home, '.env')))
     fs.writeFileSync(
       path.join(home, '.env'),
-      '# Discord bot token; do not commit this file.\nDISCORD_BOT_TOKEN=\n',
+      slack
+        ? '# Slack tokens; do not commit this file.\nSLACK_BOT_TOKEN=\nSLACK_APP_TOKEN=\n'
+        : '# Discord bot token; do not commit this file.\nDISCORD_BOT_TOKEN=\n',
       { flag: 'wx', mode: 0o600 },
     );
   fs.mkdirSync(path.join(home, 'skills'), { recursive: true, mode: 0o700 });
@@ -410,7 +432,7 @@ export async function init(home: string, args: string[], io: InitIO = {}): Promi
     ? `A nightly self-review is scheduled in channel ${reviewChannel} at ${reviewAt} (${config.runtime.timezone ?? hostTimeZone()}). It starts reviewing once the daemon runs.\n`
     : `Recommended: make a quiet channel for a nightly self-review, then run clawstrum review schedule --channel ID.\n`;
   (io.print ?? console.log)(
-    `Created ${home}\nSet DISCORD_BOT_TOKEN in ${path.join(home, '.env')}.\n${reviewNote}Then: clawstrum account login main\n      clawstrum doctor\n      clawstrum start`,
+    `Created ${home}\nSet ${slack ? 'SLACK_BOT_TOKEN and SLACK_APP_TOKEN' : 'DISCORD_BOT_TOKEN'} in ${path.join(home, '.env')}.\n${reviewNote}Then: clawstrum account login main\n      clawstrum doctor\n      clawstrum start`,
   );
 }
 function getAccount(config: Config, id: string | undefined): Account {
