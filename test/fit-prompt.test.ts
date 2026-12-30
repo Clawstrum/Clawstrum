@@ -12,7 +12,7 @@ function sophiaLike() {
     rebasing: true,
     chunk: 'abc',
     sourceParts: [
-      { id: 'memory:channel:1', text: text(96000, 'c') },
+      { id: 'memory:channel:1', text: text(30000, 'c') },
       { id: 'memory:shared:1', text: text(144000, 's') },
     ],
     existingCurrentMemory: { 'Research state': text(51000, 'e'), 'Current work': text(12000, 'w') },
@@ -36,8 +36,9 @@ test('fitPrompt brings a 600 KB maintenance prompt under the limit and keeps the
   assert.equal(out.chunk, 'abc');
   assert.equal(out.groupContext[0].instructions, '', 'the copy in applicableInstructions stays');
   assert.ok(out.contextCut.includes('applicableInstructions'));
-  // The channel's own memory document is kept ahead of the shared one in a rebase.
-  assert.ok(out.sourceParts[0].text.length >= out.sourceParts[1].text.length);
+  // A rebase never cuts the memory document it rewrites (2026-12-30); the shared one is cut.
+  assert.equal(out.sourceParts[0].text, payload.sourceParts[0].text);
+  assert.ok(out.sourceParts[1].text.length < payload.sourceParts[1].text.length);
   assert.equal(payload.sourceParts[1].text.length, 144000, 'the input is not changed');
 });
 

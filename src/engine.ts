@@ -32,8 +32,20 @@ import {
   trackMaintenance,
 } from './maintenance-alert.js';
 import { consolidationRequestKey } from './compaction.js';
-import { ensureMemory } from './memory.js';
-import { archiveProviderRecord, archiveRecord, historyBytes } from './history.js';
+import { ensureMemory, memoryFile } from './memory.js';
+import { archiveProviderRecord, archiveRecord, historyBytes, historyPosition } from './history.js';
+import {
+  clearStop,
+  markWoken,
+  memoryStamp,
+  readStop,
+  recordFailure,
+  resumeReason,
+  resumeStop,
+  stopText,
+  wakeDue,
+} from './maintenance-stop.js';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -721,6 +733,154 @@ export class Engine {
     this.checkStuckMaintenance(now);
     if (!this.draining && this.maintenanceAvailable(now)) this.groupReviews.tick(now);
   }
+  /** Commit of the running build (dist/BUILD.json); a different one resumes stopped passes. */
+  private readonly buildCommit: string | null = (() => {
+    try {
+      return (
+        (
+          JSON.parse(fs.readFileSync(new URL('./BUILD.json', import.meta.url), 'utf8')) as {
+            commit?: string;
+          }
+        ).commit ?? null
+      );
+    } catch {
+      return null;
+    }
+  })();
+  /** Largest memory-pass prompt for a provider: agy's message limit, or the configured byte cap. */
+  private maintenancePromptLimit(provider: ProviderName): number | undefined {
+    if (provider === 'gemini') return GEMINI_MAINTENANCE_PROMPT_BYTES;
+    return this.config.runtime.maintenance.maxPromptBytes[provider];
+  }
+  private memoryFiles(sessionId: string | null): string[] {
+    return sessionId
+      ? [memoryFile(this.store, sessionId), memoryFile(this.store, null)]
+      : [memoryFile(this.store, null)];
+  }
+  /**
+   * True while a session's memory passes are stopped after repeated errors a retry cannot fix
+   * (maintenance-stop.ts). Checks only a session that has a stop row; a change that could fix it
+   * lets the session try once more and is recorded.
+   */
+  private maintenanceStopped(
+    sessionId: string | null,
+    workerKey: string,
+    recordEvent: (type: string, content: unknown) => unknown,
+  ): boolean {
+    const state = readStop(this.store, workerKey);
+    if (!state?.stoppedAt) return false;
+    const files = memoryStamp(this.memoryFiles(sessionId));
+    const provider = state.provider as ProviderName | undefined;
+    const reason = resumeReason(state, {
+      build: this.buildCommit,
+      limit: provider ? (this.maintenancePromptLimit(provider) ?? null) : (state.limit ?? null),
+      memoryBytes: files.bytes,
+      memoryStamp: files.stamp,
+      requestedSince: !!this.store.get(
+        "SELECT seq FROM history_records WHERE session_id IS ? AND group_id IS NULL AND seq>? AND kind='memory_review_request' LIMIT 1",
+        sessionId,
+        state.historySeq ?? Number.MAX_SAFE_INTEGER,
+      ),
+    });
+    if (!reason) return true;
+    resumeStop(this.store, workerKey, state);
+    recordEvent('maintenance_resumed', {
+      reason,
+      class: state.class,
+      failures: state.count,
+      stoppedAt: state.stoppedAt,
+      memoryBytes: files.bytes,
+    });
+    return false;
+  }
+  /** Count a failed pass; on the stop, record it, post the alert and wake the alert channel's lead. */
+  private noteMaintenanceFailure(
+    error: unknown,
+    input: {
+      sessionId: string | null;
+      workerKey: string;
+      provider: ProviderName;
+      kind: string;
+      recordEvent: (type: string, content: unknown) => unknown;
+    },
+  ): void {
+    const now = Date.now();
+    const files = memoryStamp(this.memoryFiles(input.sessionId));
+    const { state, stopped } = recordFailure(
+      this.store,
+      input.workerKey,
+      error,
+      {
+        provider: input.provider,
+        build: this.buildCommit,
+        limit: this.maintenancePromptLimit(input.provider) ?? null,
+        memoryBytes: files.bytes,
+        memoryStamp: files.stamp,
+        historySeq: historyPosition(this.store, input.sessionId),
+      },
+      now,
+    );
+    if (!stopped || !state) return;
+    input.recordEvent('maintenance_stopped', {
+      class: state.class,
+      failures: state.count,
+      error: state.lastError.slice(0, 2000),
+      provider: state.provider,
+      limit: state.limit,
+      memoryBytes: state.memoryBytes,
+      kind: input.kind,
+    });
+    const channelId = this.config.runtime.maintenance.alertChannelId;
+    if (!channelId || !wakeDue(state, now)) return;
+    const target = this.store.get<{ id: string }>(
+      'SELECT id FROM sessions WHERE channel_id=?',
+      channelId,
+    );
+    if (!target) return;
+    const session = input.sessionId
+      ? this.store.get<{ channel_id: string }>(
+          'SELECT channel_id FROM sessions WHERE id=?',
+          input.sessionId,
+        )
+      : undefined;
+    let name: string | undefined;
+    try {
+      name = session
+        ? (this.store.get<{ name: string | null }>(
+            'SELECT name FROM group_channels WHERE channel_id=? AND name IS NOT NULL LIMIT 1',
+            session.channel_id,
+          )?.name ?? undefined)
+        : undefined;
+    } catch {
+      name = undefined;
+    }
+    const where = session ? `${name ?? 'channel'} (${session.channel_id})` : 'shared memory';
+    const text = stopText({
+      where,
+      state,
+      kind: input.kind,
+      memoryFile: input.sessionId ? memoryFile(this.store, input.sessionId) : null,
+    });
+    this.store.transaction(() => {
+      this.store.notice(target.id, text.notice, `maintenance-stop:${input.workerKey}:${now}`);
+      // A task turn, like a watch's wake: the alert channel's lead acts on it, not only a post.
+      this.store.enqueue({
+        id: `maintenance-stop-wake:${input.workerKey}:${now}`,
+        sessionId: target.id,
+        author: 'Clawstrum maintenance',
+        kind: 'task',
+        content: text.wake,
+        at: now,
+      });
+      markWoken(this.store, input.workerKey, state, now);
+      archiveRecord(this.store, {
+        id: `maintenance-stop-alert:${input.workerKey}:${now}:${randomUUID()}`,
+        sessionId: target.id,
+        kind: 'maintenance_alert',
+        content: { stopped: input.workerKey, state, text: text.notice },
+      });
+    });
+  }
   private lastStuckCheck = 0;
   /** Tell the alert channel when a memory pass is blocked or has stopped moving. A pass blocked on
    * a dropped work reference once went unnoticed for two months because the block only wrote a
@@ -1079,6 +1239,8 @@ export class Engine {
         }
         continue;
       }
+      // Stopped after repeated errors a retry cannot fix: no call until something changes.
+      if (this.maintenanceStopped(sessionId, workerKey, recordEvent)) continue;
       const retryKey = `${workerKey}:${review ? 'review' : dailyRun ? 'daily' : 'rotation'}`;
       const retryStateKey = `maintenance-retry:${retryKey}`;
       const retryState = JSON.parse(
@@ -1138,7 +1300,9 @@ export class Engine {
         // A saved review reads only the newest chunks of its backlog, like a saved rotating pass.
         resumed: review ? reviewSaved(session) : resumed,
         // agy takes a message of about 150 KB, and a text-only call cannot read a longer one.
-        maxPromptBytes: account.provider === 'gemini' ? GEMINI_MAINTENANCE_PROMPT_BYTES : undefined,
+        // Claude and Codex fail a prompt over their context window; measured 2026-12-30, a 3.3 MB
+        // one channel's pass failed 65 times in 3 days with no limit set.
+        maxPromptBytes: this.maintenancePromptLimit(account.provider),
         // Its system-prompt slot takes 600 KB: the memory and read-only context go there, uncut.
         systemPromptBytes:
           account.provider === 'gemini' ? GEMINI_SYSTEM_PROMPT_LIMIT_BYTES : undefined,
@@ -1217,6 +1381,7 @@ export class Engine {
             }
           }
           this.store.exec('DELETE FROM metadata WHERE key=?', retryStateKey);
+          clearStop(this.store, workerKey);
           this.consolidationRetry.set(retryKey, Date.now() + 60000);
         })
         .catch((error) => {
@@ -1225,6 +1390,18 @@ export class Engine {
           recordEvent(review ? 'memory_review_deferred' : 'consolidation_deferred', {
             error: String(error),
           });
+          try {
+            this.noteMaintenanceFailure(error, {
+              sessionId,
+              workerKey,
+              provider: account.provider,
+              kind: review ? 'memory review' : dailyRun ? 'daily memory pass' : 'memory pass',
+              recordEvent,
+            });
+          } catch (stopError) {
+            // The normal backoff below still applies; a failing stop record must not lose it.
+            console.error(`maintenance stop record failed: ${String(stopError)}`);
+          }
           const failures = (retryState.failures ?? 0) + 1;
           const retryAt =
             error instanceof MaintenanceDeferred
