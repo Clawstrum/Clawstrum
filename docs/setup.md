@@ -128,6 +128,25 @@ By default the agent answers only owners, in configured channels, their threads 
 
 With Read Message History, Clawstrum catches up on missed messages at startup, on reconnect and in periodic sweeps, at most 1,000 per channel per sweep. A new conversation reads back 24 hours.
 
+## Terminal channels
+
+A channel listed in `discord.terminalChannelIds` works as a shell instead of a conversation. A message there from someone in `discord.ownerIds` runs as a command in a bash process on the Clawstrum host, as the daemon's user, and the reply is the command's output. Messages from anyone else, and from bots, are ignored without a reply. Nothing in a terminal channel reaches a model: it gets no session, workspace, AGENTS.md, inbound row, history record or outbox row, and the output is sent straight through the Discord client. Each command writes one local log line (channel, author, the first 200 characters of the command, exit code and duration); the output is not logged.
+
+```json
+"discord": {
+  "ownerIds": ["123456789012345678"],
+  "channelIds": ["234567890123456789"],
+  "terminalChannelIds": ["456789012345678901"],
+  "terminal": { "commandTimeoutMs": 600000 }
+}
+```
+
+List a terminal channel only in `terminalChannelIds`, not also in `channelIds`. If a channel is in both lists it works as a terminal, and the daemon logs a `config_warning` at start. `terminalChannelIds` is reloaded from `config.json` without a restart, like `channelIds`. The other `discord.terminal` settings need a restart: `commandTimeoutMs` (default 600000, 10 minutes), `maxOutputChars` (longest inline reply, default 1900, at most 2000), `shell` (default `/bin/bash`) and `cwd` (start directory, default the daemon user's home).
+
+Each terminal channel, and each thread under one, has one persistent shell, so `cd` and `export` carry over between messages. Commands run one at a time; later ones wait their turn. A command wrapped in a code block or inline code runs without the backticks. The reply is the output (stdout and stderr together, colour codes removed) in a code block, with the exit code when it is not 0. Output longer than `maxOutputChars` is sent in part inline and in full as a `.txt` attachment. Three messages are controls, matched on the exact text: `^C` sends SIGINT to the running command, `!reset` (or `!exit`) kills the shell and anything running in it and starts a fresh one in the start directory, and `!status` shows the shell's process id, its directory, the running command and how long it has run. A command that passes the time limit gets SIGINT, then SIGKILL; if it still has not stopped (a loop run by bash itself), the shell is replaced by a fresh one and the reply says so.
+
+Limits: there is no terminal emulator, so full-screen programs (`vim`, `top`, `less`) and anything that waits for typed input do not work; commands read from `/dev/null`. Output from a background job (`cmd &`) after its command has returned is not shown. Messages sent while Clawstrum is offline are not run when it comes back. A daemon restart kills every shell and any running command. The shell runs with the daemon's environment (the bot token is already removed from it) and does not read `.bashrc`; run `source ~/.bashrc` once if you want it. Everything typed and printed is stored by Discord, so do not print secrets there. On a shared login node, run heavy work through the scheduler, not in the terminal channel.
+
 ## Notices
 
 Clawstrum sends no automatic "Received" message. It adds a reaction, and the agent's first reply, if the model follows its instructions, says what it will do next.

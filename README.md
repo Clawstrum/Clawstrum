@@ -55,6 +55,7 @@ Open the `main` channel. The agent writes first and asks about your field, your 
 - A message you send while the agent works joins the current run on Claude and Codex. On Gemini it ends the current turn and starts a new one with the same context. A message with a file attached always waits. See [live steering](docs/live-steering.md).
 - Research tools: literature search, paper retrieval with citation checks, Slurm jobs, and channel groups that share findings between related projects.
 - Work can spread over several subscription accounts. When one reaches its limit, work moves to another.
+- A channel listed in `discord.terminalChannelIds` works as a shell for owners instead: each message runs as a command and the reply is its output, with no model involved. See [terminal channels](docs/setup.md#terminal-channels).
 
 ## Changing it
 

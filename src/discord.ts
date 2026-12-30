@@ -36,6 +36,12 @@ import {
   type ChatPlatform,
   type GroupRoute,
 } from './chat.js';
+import {
+  isTerminalChannel,
+  TerminalManager,
+  terminalControl,
+  type TerminalReply,
+} from './terminal.js';
 
 // Shared chat code that tests and older callers import from this module.
 export {
@@ -480,6 +486,15 @@ export async function sendDiscordDelivery(
     return send();
   }
 }
+/** A command typed inside a code block or inline code runs without the backticks. */
+export function unwrapCommand(text: string): string {
+  const t = text.trim();
+  const fenced = /^```[a-zA-Z0-9_-]*\n([\s\S]*?)\n?```$/.exec(t);
+  if (fenced) return fenced[1]!;
+  const inline = /^`([^`\n]+)`$/.exec(t);
+  if (inline) return inline[1]!;
+  return t;
+}
 export interface DiscordOptions {
   /** Acceptance runners sharing a bot must not alter its application commands. */
   registerCommands?: boolean;
@@ -527,6 +542,8 @@ export class Discord implements ChatPlatform {
   private readonly pending = new Set<Promise<void>>();
   /** Commands, the shared-channel name check, voice notes and queueing (src/chat.ts). */
   private readonly inbox: ChatInbox;
+  /** Shells for discord.terminalChannelIds; see src/terminal.ts. */
+  readonly terminal = new TerminalManager(() => this.config.discord.terminal);
   constructor(
     readonly config: Config,
     readonly store: Store,
@@ -607,6 +624,14 @@ export class Discord implements ChatPlatform {
       if (this.closing) return;
       if (typing.user.bot) return;
       if (
+        isTerminalChannel(
+          config,
+          typing.channel.id,
+          'parentId' in typing.channel ? typing.channel.parentId : null,
+        )
+      )
+        return;
+      if (
         !accepts(
           config,
           typing.user.id,
@@ -667,6 +692,17 @@ export class Discord implements ChatPlatform {
     );
   }
   private async onMessage(message: Message, acknowledge = true): Promise<void> {
+    if (message.author.id === this.client.user?.id) return;
+    // A terminal channel is handled before anything else: no session, workspace, group record,
+    // history record, inbound row or model ever sees its messages.
+    if (
+      isTerminalChannel(
+        this.config,
+        message.channelId,
+        'parentId' in message.channel ? message.channel.parentId : null,
+      )
+    )
+      return this.onTerminalMessage(message, acknowledge);
     const test = this.options.testWebhook;
     const automated =
       test &&
@@ -715,6 +751,86 @@ export class Discord implements ChatPlatform {
       },
       acknowledge,
     );
+  }
+  /** Run an owner's message in a terminal channel as a shell command and reply with the output. */
+  private async onTerminalMessage(message: Message, live: boolean): Promise<void> {
+    const discord = this.config.discord;
+    if (message.author.bot || message.webhookId || !discord.ownerIds.includes(message.author.id))
+      return;
+    if (discord.guildId && message.guildId && message.guildId !== discord.guildId) return;
+    // Messages replayed by recovery after downtime are never run: they may be hours old.
+    if (!live) return;
+    const text = message.content;
+    if (!text.trim()) return;
+    if (
+      !this.store.exec(
+        'INSERT OR IGNORE INTO command_receipts(message_id) VALUES(?)',
+        `terminal:${message.id}`,
+      ).changes
+    )
+      return;
+    const channelId = message.channelId;
+    // A thread's shell belongs to its listed parent channel (used to close it once unlisted).
+    const parent = 'parentId' in message.channel ? message.channel.parentId : null;
+    const scope = parent && discord.terminalChannelIds.includes(parent) ? parent : channelId;
+    const control = terminalControl(text);
+    let reply: TerminalReply;
+    if (control === 'interrupt') reply = { content: await this.terminal.interrupt(channelId) };
+    else if (control === 'reset') reply = { content: await this.terminal.reset(channelId, scope) };
+    else if (control === 'status') reply = { content: this.terminal.status(channelId) };
+    else {
+      const command = unwrapCommand(text);
+      const typing = setInterval(() => void this.terminalTyping(message), 8000);
+      void this.terminalTyping(message);
+      try {
+        reply = await this.terminal.run(channelId, command, `output-${message.id}.txt`, scope);
+      } finally {
+        clearInterval(typing);
+      }
+      console.log(
+        JSON.stringify({
+          level: 'info',
+          event: 'terminal_command',
+          at: new Date().toISOString(),
+          channel: channelId,
+          author: message.author.id,
+          command: command.length > 200 ? command.slice(0, 200) + '...' : command,
+          exitCode: reply.exitCode ?? null,
+          durationMs: reply.durationMs ?? null,
+        }),
+      );
+    }
+    await this.sendTerminalReply(message, reply);
+  }
+  private async terminalTyping(message: Message): Promise<void> {
+    try {
+      if ('sendTyping' in message.channel) await message.channel.sendTyping();
+    } catch {
+      // Typing is a hint only.
+    }
+  }
+  /** Sent straight through the Discord client, not the outbox, so command output is never stored
+   * in SQLite. Retried a few times; command_receipts already keeps a message from running twice. */
+  private async sendTerminalReply(message: Message, reply: TerminalReply): Promise<void> {
+    if (this.closing || !('send' in message.channel)) return;
+    const payload = {
+      content: reply.content,
+      allowedMentions: { parse: [] as never[] },
+      reply: { messageReference: message.id, failIfNotExists: false },
+      files: reply.file ? [{ attachment: reply.file.data, name: reply.file.name }] : [],
+    };
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await message.channel.send(payload);
+        return;
+      } catch (error) {
+        if (attempt >= 2 || permanentDeliveryError(error) || this.closing) {
+          this.report(error);
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
+      }
+    }
   }
   private async onCommand(i: ChatInputCommandInteraction): Promise<void> {
     if (
@@ -884,7 +1000,9 @@ export class Discord implements ChatPlatform {
     log.begin('discovery', this.config.discord.channelIds.length);
     // Include configured channels and their discoverable active/recent archived threads,
     // even when a conversation has never received a live gateway event.
-    await recoverTogether(this.config.discord.channelIds, async (id) => {
+    const terminals = this.config.discord.terminalChannelIds;
+    const conversations = this.config.discord.channelIds.filter((id) => !terminals.includes(id));
+    await recoverTogether(conversations, async (id) => {
       if (this.closing) return;
       try {
         const channel = await this.bounded(this.client.channels.fetch(id), `channels.fetch ${id}`);
@@ -1064,6 +1182,7 @@ export class Discord implements ChatPlatform {
     if (this.connected && !this.discovering && Date.now() - this.lastDiscovery > 60000)
       void this.recoverDiscovery().catch((e) => this.report(e));
     await this.delivery.tick();
+    this.terminal.prune(this.config.discord.terminalChannelIds);
     if (this.typingBusy || Date.now() - this.lastTyping < 8000) return;
     this.typingBusy = true;
     this.lastTyping = Date.now();
@@ -1085,6 +1204,8 @@ export class Discord implements ChatPlatform {
     // destroy() is asynchronous. Wait for it and already accepted handlers before
     // the caller closes SQLite, and never race multiple destroy calls.
     this.closePromise = Promise.allSettled([
+      // Kills every terminal shell; a running command is stopped and its reply is not sent.
+      this.terminal.closeAll(),
       Promise.resolve().then(() => this.client.destroy()),
       ...this.pending,
       ...this.recoveryPasses,

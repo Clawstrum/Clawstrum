@@ -514,8 +514,13 @@ function walkSchema(
   const parts = [`${leafPath}: current=${formatValue(current)}`];
   if (node.default !== undefined) parts.push(`default=${formatValue(node.default)}`);
   parts.push(`type=${typeLabel(node)}`);
-  // discord.channelIds applies without a restart (channelReloader), so it is never stale.
-  if (fromFile !== undefined && leafPath !== 'discord.channelIds') {
+  // discord.channelIds and discord.terminalChannelIds apply without a restart (channelReloader),
+  // so they are never stale.
+  if (
+    fromFile !== undefined &&
+    leafPath !== 'discord.channelIds' &&
+    leafPath !== 'discord.terminalChannelIds'
+  ) {
     const inFile = redactSecret(leaf, fromFile);
     if (formatValue(inFile) !== formatValue(current))
       parts.push(`in file=${formatValue(inFile)} (applies after restart)`);
@@ -653,6 +658,10 @@ export function renderDashboardPosts(data: DashboardData): DashboardPost[] {
   const channelLines = data.channels.map(
     (c) =>
       `${c.channelId} (${c.name}): workspace=${c.workspace ?? 'unknown'}; account override=${c.preferredAccount ?? 'automatic'}; model request=${c.modelOverride ?? 'none'}; active account=${c.activeAccount ?? 'none yet'}; active model=${c.activeModel ?? 'unset'}; groups=${c.groups.length ? c.groups.join(', ') : 'none'}`,
+  );
+  const terminals = data.config.discord.terminalChannelIds;
+  channelLines.push(
+    `Terminal channels (discord.terminalChannelIds; an owner's message runs as a shell command, never reaches a model): ${terminals.length ? terminals.join(', ') : 'none'}`,
   );
   posts.push({
     key: 'channels',
