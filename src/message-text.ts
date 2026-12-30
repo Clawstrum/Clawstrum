@@ -76,4 +76,13 @@ export function stripQuietMarker(text: string): string {
   // An unclosed fence means the end of the text is a literal example; leave it alone.
   return fence ? kept : kept.replace(TRAILING_QUIET_MARKER, '');
 }
+/** True when a reply ends with the silence marker outside a code example: the model meant to stay
+ * quiet. Stripping only the marker from "Nothing was sent to you ... CLAWSTRUM_QUIET" posts a note
+ * that says nothing was posted. */
+export function endsWithQuietMarker(text: string): boolean {
+  const t = text.trimEnd();
+  return (
+    TRAILING_QUIET_MARKER.test(t) && !TRAILING_QUIET_MARKER.test(stripQuietMarker(t).trimEnd())
+  );
+}
 const TRAILING_QUIET_MARKER = /(?:^|\s)CLAWSTRUM_QUIET\s*$/;
