@@ -74,7 +74,7 @@ import {
   providerToolRefusal,
   toolResultErrorText,
 } from './providers.js';
-import { GEMINI_MAINTENANCE_PROMPT_BYTES } from './gemini-acp.js';
+import { GEMINI_MAINTENANCE_PROMPT_BYTES, GEMINI_SYSTEM_PROMPT_LIMIT_BYTES } from './gemini-acp.js';
 import { downloadAttachments } from './attachments.js';
 import { transcribeVoiceNotes } from './voice.js';
 import { tickScheduler } from './scheduler.js';
@@ -1134,6 +1134,9 @@ export class Engine {
         resumed: review ? reviewSaved(session) : resumed,
         // agy takes a message of about 150 KB, and a text-only call cannot read a longer one.
         maxPromptBytes: account.provider === 'gemini' ? GEMINI_MAINTENANCE_PROMPT_BYTES : undefined,
+        // Its system-prompt slot takes 600 KB: the memory and read-only context go there, uncut.
+        systemPromptBytes:
+          account.provider === 'gemini' ? GEMINI_SYSTEM_PROMPT_LIMIT_BYTES : undefined,
         daily: dailyRun,
         tailChunks: dailyRun
           ? dailyConfig.tailChunks

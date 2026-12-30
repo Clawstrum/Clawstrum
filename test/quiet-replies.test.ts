@@ -72,6 +72,37 @@ test('marker stripping preserves inline explanations and fenced literal examples
   );
 });
 
+test('a marker appended as the last word or line is removed; a mention mid-text stays', () => {
+  const word = 'CLAWSTRUM_QUIET';
+  assert.equal(stripQuietMarker(`Done. ${word}`).trim(), 'Done.');
+  assert.equal(stripQuietMarker(`Done.\t${word}  \n`).trim(), 'Done.');
+  assert.equal(stripQuietMarker(`x\n\n${word}`).trim(), 'x');
+  assert.equal(stripQuietMarker(word).trim(), '');
+  const inline = `use \`${word}\` when nothing needs saying`;
+  assert.equal(stripQuietMarker(inline), inline);
+  assert.equal(stripQuietMarker(`reply \`${word}\``), `reply \`${word}\``);
+  assert.equal(stripQuietMarker(`see X${word}`), `see X${word}`);
+  const fenced = `Example:\n\`\`\`\nDone. ${word}`;
+  assert.equal(stripQuietMarker(fenced), fenced);
+});
+
+test('an answer ending in the marker is delivered without it', async (t) => {
+  const f = fixture(t);
+  const provider = {
+    async run() {
+      return "I restarted that subagent's task after it failed. CLAWSTRUM_QUIET";
+    },
+  };
+  const engine = new Engine(f.config, f.store, { claude: provider, codex: provider });
+  f.enqueue('human');
+  engine.tick();
+  await settle(engine);
+  assert.deepEqual(
+    f.store.all<any>('SELECT content FROM outbox').map((r) => r.content),
+    ["I restarted that subagent's task after it failed."],
+  );
+});
+
 test('recent long messages suppress only equivalent delivered text, never a distinct answer', async (t) => {
   const progress = 'Q1: yes, the export is running. '.repeat(12);
   const recap = 'I answered both questions. Is the export running? Yes. '.repeat(8);

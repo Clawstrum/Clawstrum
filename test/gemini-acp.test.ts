@@ -1279,3 +1279,19 @@ test('without instruction sources every file section is kept and only the skill 
   );
   assert.ok(fitted.text.includes('GROUP-MEMORY'));
 });
+
+test('a text-only maintenance call with 400 KB of instructions and a short message goes through, instructions whole in the system prompt', async (t) => {
+  // A Gemini memory pass sends the memory and read-only context as instructions (system prompt)
+  // and only the chunk as the message.
+  const s = setup(t);
+  const instructions = `RULES-START\n${'memory line\n'.repeat(33000)}RULES-END`;
+  const prompt = `{"chunk":"c1","sourceParts":"${'h'.repeat(100000)}"}`;
+  await geminiAcpProvider.run(
+    s.request('text', { prompt, instructions, toolless: true }, { FAKE_ACP_APPEND: '1' }),
+  );
+  const created = s.received('session/new')[0].params;
+  assert.equal(created._meta.antigravity.systemPrompt.append, instructions);
+  assert.ok(Buffer.byteLength(instructions) <= GEMINI_SYSTEM_PROMPT_LIMIT_BYTES);
+  assert.ok(Buffer.byteLength(instructions) > GEMINI_MESSAGE_LIMIT_BYTES);
+  assert.equal(s.received('session/prompt')[0].params.prompt[0].text, prompt);
+});
