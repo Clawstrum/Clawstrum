@@ -15,6 +15,7 @@ import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import type { Config } from './config.js';
 
@@ -31,6 +32,111 @@ const MAX_CAPTURE_CHARS = 8 * 1024 * 1024;
 const MAX_FILE_BYTES = 8 * 1000 * 1000;
 /** Time between SIGINT and SIGKILL when a command is stopped, and before the shell is replaced. */
 const KILL_GRACE_MS = 3000;
+
+/** Names the shell needs to work. They are kept even when a file the daemon loads also sets them. */
+const SHELL_BASICS = new Set([
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SHELL',
+  'LANG',
+  'TZ',
+  'TMPDIR',
+  'HOSTNAME',
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'XDG_RUNTIME_DIR',
+  'DBUS_SESSION_BUS_ADDRESS',
+]);
+const SECRET_NAMES = new Set([
+  'CLAUDE_CODE_OAUTH_TOKEN',
+  'OPENAI_API_KEY',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'GITHUB_TOKEN',
+  'GH_TOKEN',
+]);
+const SECRET_PREFIXES = ['CLAUDE_TOKEN_', 'ANTHROPIC_'];
+const SECRET_PATTERN = /(TOKEN|SECRET|PASSWORD|API_KEY|PRIVATE_KEY)/i;
+
+/**
+ * The environment a terminal shell starts with: `env` minus anything that may hold one of the
+ * daemon's secrets. Removed: every name in `daemonNames` (see daemonSecretNames), the fixed
+ * provider and GitHub key names, `CLAUDE_TOKEN_*`, `ANTHROPIC_*`, and any name containing TOKEN,
+ * SECRET, PASSWORD, API_KEY or PRIVATE_KEY. Everything else is kept, and SHELL_BASICS always is.
+ * Output goes to Discord, which stores it, so `env` typed there must not show a credential.
+ */
+export function terminalShellEnv(
+  env: NodeJS.ProcessEnv,
+  daemonNames: Iterable<string> = [],
+): Record<string, string> {
+  const drop = new Set(daemonNames);
+  const out: Record<string, string> = {};
+  for (const [name, value] of Object.entries(env)) {
+    if (value === undefined) continue;
+    if (
+      !SHELL_BASICS.has(name) &&
+      (drop.has(name) ||
+        SECRET_NAMES.has(name) ||
+        SECRET_PREFIXES.some((p) => name.startsWith(p)) ||
+        SECRET_PATTERN.test(name))
+    )
+      continue;
+    out[name] = value;
+  }
+  return out;
+}
+
+/** Every string under a config key ending in "Env": the names of variables holding credentials. */
+function configEnvNames(value: unknown, key = '', out: string[] = []): string[] {
+  if (typeof value === 'string') {
+    if (/Env$/.test(key)) out.push(value);
+  } else if (Array.isArray(value)) for (const v of value) configEnvNames(v, key, out);
+  else if (value && typeof value === 'object')
+    for (const [k, v] of Object.entries(value)) configEnvNames(v, k, out);
+  return out;
+}
+
+/** Variable names in a file the daemon's environment came from; values are never kept. */
+function fileEnvNames(filename: string): string[] {
+  let text: string;
+  try {
+    text = fs.readFileSync(filename, 'utf8');
+  } catch {
+    return [];
+  }
+  if (filename.endsWith('.json')) {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? Object.keys(parsed)
+        : [];
+    } catch {
+      return [];
+    }
+  }
+  const names: string[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(line);
+    if (m) names.push(m[1]!);
+  }
+  return names;
+}
+
+/**
+ * Names of variables the daemon was given for its own use: every `...Env` setting in the config
+ * (discord.tokenEnv, each account's tokenEnv, the research and decisions key settings), and every
+ * name in the state directory's `.env` (read by loadEnv at start) and `environment.json` (read by
+ * the Kemp launcher, ops/kemp/exec.py, before it starts the daemon).
+ */
+export function daemonSecretNames(config: unknown, home?: string): string[] {
+  const names = configEnvNames(config);
+  if (home)
+    for (const file of ['.env', 'environment.json'])
+      names.push(...fileEnvNames(path.join(home, file)));
+  return [...new Set(names)];
+}
 
 export function isTerminalChannel(
   config: Config,
@@ -144,10 +250,13 @@ export class TerminalShell {
   private exitInfo = '';
   readonly startedAt = Date.now();
 
-  constructor(readonly settings: TerminalSettings) {
+  constructor(
+    readonly settings: TerminalSettings,
+    env: Record<string, string> = terminalShellEnv(process.env),
+  ) {
     this.child = spawn(settings.shell, [], {
       cwd: settings.cwd || os.homedir(),
-      env: { ...process.env, TERM: 'dumb', PAGER: 'cat', GIT_PAGER: 'cat' },
+      env: { ...env, TERM: 'dumb', PAGER: 'cat', GIT_PAGER: 'cat' },
       stdio: ['pipe', 'pipe', 'pipe'],
       // Own process group, so the whole shell can be killed with one signal.
       detached: true,
@@ -409,14 +518,18 @@ export class TerminalManager {
   private readonly lanes = new Map<string, Lane>();
   private closed = false;
 
-  constructor(private readonly settings: () => TerminalSettings) {}
+  constructor(
+    private readonly settings: () => TerminalSettings,
+    /** Environment for each new shell, read when the shell starts. */
+    private readonly env: () => Record<string, string> = () => terminalShellEnv(process.env),
+  ) {}
 
   /** The channel's shell, started if there is none or it has died (or `fresh` is set). */
   private lane(channelId: string, scope?: string, fresh = false): Lane {
     let lane = this.lanes.get(channelId);
     if (!lane || !lane.shell.alive || fresh) {
       lane = {
-        shell: new TerminalShell(this.settings()),
+        shell: new TerminalShell(this.settings(), this.env()),
         queue: lane?.queue ?? [],
         // A drain loop still running on the old shell carries on with the new one.
         draining: lane?.draining ?? false,

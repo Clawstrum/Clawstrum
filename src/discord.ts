@@ -37,9 +37,11 @@ import {
   type GroupRoute,
 } from './chat.js';
 import {
+  daemonSecretNames,
   isTerminalChannel,
   TerminalManager,
   terminalControl,
+  terminalShellEnv,
   type TerminalReply,
 } from './terminal.js';
 
@@ -543,7 +545,10 @@ export class Discord implements ChatPlatform {
   /** Commands, the shared-channel name check, voice notes and queueing (src/chat.ts). */
   private readonly inbox: ChatInbox;
   /** Shells for discord.terminalChannelIds; see src/terminal.ts. */
-  readonly terminal = new TerminalManager(() => this.config.discord.terminal);
+  readonly terminal = new TerminalManager(
+    () => this.config.discord.terminal,
+    () => terminalShellEnv(process.env, daemonSecretNames(this.config, this.store.home)),
+  );
   constructor(
     readonly config: Config,
     readonly store: Store,

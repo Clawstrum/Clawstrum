@@ -6,7 +6,14 @@ import path from 'node:path';
 import { configSchema, configWarnings, channelReloader, readConfig } from '../src/config.js';
 import { Discord, unwrapCommand } from '../src/discord.js';
 import { Engine } from '../src/engine.js';
-import { bashQuote, formatResult, stripAnsi, TerminalManager } from '../src/terminal.js';
+import {
+  bashQuote,
+  daemonSecretNames,
+  formatResult,
+  stripAnsi,
+  TerminalManager,
+  terminalShellEnv,
+} from '../src/terminal.js';
 import { collectDashboardData, renderDashboardPosts } from '../src/dashboard.js';
 import { fixture, ok } from './helpers.js';
 
@@ -300,4 +307,107 @@ test('a thread under a terminal channel has its own shell, kept until the channe
   discord.terminal.prune([]);
   assert.equal(discord.terminal.shellPid(thread.id), undefined);
   assert.equal(discord.terminal.shellPid(TERMINAL), undefined);
+});
+
+test('terminalShellEnv drops secret names and keeps the rest (fake values only)', () => {
+  const fake: NodeJS.ProcessEnv = {
+    PATH: '/fake/bin',
+    HOME: '/fake/home',
+    USER: 'fakeuser',
+    LD_PRELOAD: '/fake/lib.so',
+    LANG: 'C.UTF-8',
+    SLURM_JOB_ID: '1',
+    CLAWSTRUM_FAKE_SETTING: 'x',
+    FAKE_DISCORD_VAR: 'x',
+    FAKE_FROM_FILE: 'x',
+    CLAUDE_CODE_OAUTH_TOKEN: 'x',
+    CLAUDE_TOKEN_FAS: 'x',
+    ANTHROPIC_BASE_URL: 'x',
+    OPENAI_API_KEY: 'x',
+    GEMINI_API_KEY: 'x',
+    GOOGLE_API_KEY: 'x',
+    GITHUB_TOKEN: 'x',
+    GH_TOKEN: 'x',
+    MY_db_password: 'x',
+    AWS_SECRET_ACCESS_KEY: 'x',
+    OPENROUTER_API_KEY: 'x',
+    SSH_PRIVATE_KEY_FILE: 'x',
+    UNDEFINED_ONE: undefined,
+  };
+  const out = terminalShellEnv(fake, ['FAKE_DISCORD_VAR', 'FAKE_FROM_FILE', 'PATH']);
+  assert.deepEqual(Object.keys(out).sort(), [
+    'CLAWSTRUM_FAKE_SETTING',
+    'HOME',
+    'LANG',
+    'LD_PRELOAD',
+    'PATH',
+    'SLURM_JOB_ID',
+    'USER',
+  ]);
+  assert.equal(out.PATH, '/fake/bin', 'PATH is kept even when a daemon file also sets it');
+  assert.equal(fake.GITHUB_TOKEN, 'x', 'the input is not changed');
+});
+
+test('daemonSecretNames lists config ...Env names and names from .env and environment.json', (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'clawstrum-envnames-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  fs.writeFileSync(
+    path.join(home, '.env'),
+    '# comment\nexport FAKE_DOTENV_A=1\nFAKE_DOTENV_B = 2\n',
+  );
+  fs.writeFileSync(
+    path.join(home, 'environment.json'),
+    JSON.stringify({ FAKE_JSON_A: '1', FAKE_JSON_B: '2' }),
+  );
+  const config = {
+    discord: { tokenEnv: 'FAKE_BOT_VAR', ownerIds: ['1'] },
+    accounts: [{ id: 'a', tokenEnv: 'FAKE_ACCOUNT_VAR' }, { id: 'b' }],
+    research: { literature: { springerKeyEnv: 'FAKE_SPRINGER_VAR' } },
+  };
+  assert.deepEqual(daemonSecretNames(config, home).sort(), [
+    'FAKE_ACCOUNT_VAR',
+    'FAKE_BOT_VAR',
+    'FAKE_DOTENV_A',
+    'FAKE_DOTENV_B',
+    'FAKE_JSON_A',
+    'FAKE_JSON_B',
+    'FAKE_SPRINGER_VAR',
+  ]);
+  assert.deepEqual(daemonSecretNames(config, path.join(home, 'missing')).sort(), [
+    'FAKE_ACCOUNT_VAR',
+    'FAKE_BOT_VAR',
+    'FAKE_SPRINGER_VAR',
+  ]);
+});
+
+test('a terminal shell cannot see secrets from the daemon environment', async (t) => {
+  const names = [
+    'FAKE_SECRET_TOKEN',
+    'FAKE_BOT_VAR_FOR_TEST',
+    'FAKE_ENVFILE_VAR',
+    'FAKE_PLAIN_VAR',
+  ];
+  const before = names.map((n) => process.env[n]);
+  t.after(() =>
+    names.forEach((n, i) =>
+      before[i] === undefined ? delete process.env[n] : (process.env[n] = before[i]),
+    ),
+  );
+  process.env.FAKE_SECRET_TOKEN = 'fake-value-not-a-secret';
+  process.env.FAKE_BOT_VAR_FOR_TEST = 'fake-value-not-a-secret';
+  process.env.FAKE_ENVFILE_VAR = 'fake-value-not-a-secret';
+  process.env.FAKE_PLAIN_VAR = 'visible';
+  const { f, send, sent } = setup(t);
+  f.config.discord.tokenEnv = 'FAKE_BOT_VAR_FOR_TEST';
+  fs.writeFileSync(
+    path.join(f.store.home, 'environment.json'),
+    JSON.stringify({ FAKE_ENVFILE_VAR: 'fake-value-not-a-secret' }),
+  );
+  await send(
+    'echo ${FAKE_SECRET_TOKEN:-unset} ${FAKE_BOT_VAR_FOR_TEST:-unset} ${FAKE_ENVFILE_VAR:-unset} ${FAKE_PLAIN_VAR:-unset}',
+  );
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].content, /```\nunset unset unset visible\n```/);
+  await send('test -n "$PATH" && echo has-path');
+  assert.match(sent[1].content, /has-path/);
 });
