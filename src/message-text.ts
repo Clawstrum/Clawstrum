@@ -52,10 +52,11 @@ export function normalizeMessageText(text: string, plainDashes = false): string 
   return result + text.slice(copied);
 }
 /** The bare silence marker is a control line, never a chat message. Preserve quoted/code
- * examples and inline discussion, so users can still ask what the protocol means. */
+ * examples and inline discussion, so users can still ask what the protocol means.
+ * A marker appended as the last word of an answer is removed too. */
 export function stripQuietMarker(text: string): string {
   let fence: { marker: string; length: number } | undefined;
-  return text
+  const kept = text
     .split('\n')
     .filter((line) => {
       const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
@@ -72,4 +73,7 @@ export function stripQuietMarker(text: string): string {
       return !!fence || line.trim() !== 'CLAWSTRUM_QUIET';
     })
     .join('\n');
+  // An unclosed fence means the end of the text is a literal example; leave it alone.
+  return fence ? kept : kept.replace(TRAILING_QUIET_MARKER, '');
 }
+const TRAILING_QUIET_MARKER = /(?:^|\s)CLAWSTRUM_QUIET\s*$/;
