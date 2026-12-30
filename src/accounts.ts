@@ -9,8 +9,6 @@ export type FailureKind =
   | 'session'
   | 'transient'
   | 'budget'
-  /** This conversation's context cannot fit this route's model; another route may still fit. */
-  | 'oversize'
   | 'fatal';
 export class ProviderFailure extends Error {
   constructor(

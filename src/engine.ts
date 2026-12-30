@@ -415,25 +415,15 @@ export class Engine {
    * Accounts a channel may not use because the owner limited it to one provider (metadata
    * provider-only:<session> = 'codex', 'claude' or 'gemini'). Without this, a quota error can move such a
    * channel to the other provider, where its requests are refused.
-   * Also the routes this conversation recently failed with an `oversize` failure (see
-   * markRouteOversize), until that mark expires.
    */
-  private foreignAccounts(
-    session: Session | undefined,
-    pool = this.pool,
-    now = Date.now(),
-  ): Set<string> {
+  private foreignAccounts(session: Session | undefined, pool = this.pool): Set<string> {
     const only = session
       ? this.store.get<{ value: string }>(
           'SELECT value FROM metadata WHERE key=?',
           `provider-only:${session.id}`,
         )?.value
       : undefined;
-    const excluded = new Set(
-      only ? pool.accounts.filter((a) => a.provider !== only).map((a) => a.id) : [],
-    );
-    for (const route of oversizeRoutes(this.store, session?.id, now)) excluded.add(route);
-    return excluded;
+    return new Set(only ? pool.accounts.filter((a) => a.provider !== only).map((a) => a.id) : []);
   }
   private choose(
     session: Session | undefined,
@@ -441,7 +431,7 @@ export class Engine {
     now = Date.now(),
     pool = this.pool,
   ) {
-    const excluded = new Set([...attempted, ...this.foreignAccounts(session, pool, now)]);
+    const excluded = new Set([...attempted, ...this.foreignAccounts(session, pool)]);
     if (pool === this.pool) pool = this.poolFor(session);
     for (const account of pool.accounts) {
       const used =
@@ -2282,17 +2272,6 @@ export class Engine {
             state.controller = new AbortController();
             continue;
           }
-          if (failure.kind === 'oversize') {
-            // The context does not fit this route's model. Retrying it only re-sends the same
-            // oversized context (2026-12-30: about 80 million Codex input tokens in 29 minutes),
-            // so this conversation skips the route for a while and the run moves on, like a
-            // quota handoff. The native thread is not resumed: it holds the oversized context.
-            markRouteOversize(this.store, session.id, accountRoute(account));
-            this.store.exec('UPDATE sessions SET remote_id=NULL WHERE id=?', session.id);
-            attempted.add(accountRoute(account));
-            state.controller = new AbortController();
-            continue;
-          }
           if (failure.kind === 'quota' || failure.kind === 'auth') {
             this.pool.fail(account, failure);
             attempted.add(accountRoute(account));
@@ -2474,47 +2453,4 @@ export class Engine {
         ]),
     );
   }
-}
-
-/** How long a conversation skips a route after an `oversize` failure on it. */
-export const OVERSIZE_ROUTE_SKIP_MS = 6 * 3600000;
-const oversizeKey = (sessionId: string) => `route-oversize:${sessionId}`;
-/** Routes (accountRoute strings) this conversation skips because its context did not fit them. */
-export function oversizeRoutes(store: Store, sessionId: string | undefined, now = Date.now()) {
-  if (!sessionId) return [];
-  const raw = store.get<{ value: string }>(
-    'SELECT value FROM metadata WHERE key=?',
-    oversizeKey(sessionId),
-  )?.value;
-  if (!raw) return [];
-  try {
-    return Object.entries(JSON.parse(raw) as Record<string, number>)
-      .filter(([, until]) => until > now)
-      .map(([route]) => route);
-  } catch {
-    return [];
-  }
-}
-export function markRouteOversize(
-  store: Store,
-  sessionId: string,
-  route: string,
-  now = Date.now(),
-): void {
-  let routes: Record<string, number> = {};
-  try {
-    routes = JSON.parse(
-      store.get<{ value: string }>('SELECT value FROM metadata WHERE key=?', oversizeKey(sessionId))
-        ?.value ?? '{}',
-    );
-  } catch {
-    /* A damaged mark is replaced. */
-  }
-  routes = Object.fromEntries(Object.entries(routes).filter(([, until]) => until > now));
-  routes[route] = now + OVERSIZE_ROUTE_SKIP_MS;
-  store.exec(
-    'INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-    oversizeKey(sessionId),
-    JSON.stringify(routes),
-  );
 }
