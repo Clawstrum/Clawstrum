@@ -170,6 +170,23 @@ export const researchSchema = z
       .regex(/^[A-Za-z_][A-Za-z0-9_]*$/)
       .default('OPENALEX_API_KEY'),
     stateChars: z.number().int().min(1000).max(50000).default(12000),
+    /** Caps on the harness-written blocks in a channel's MEMORY / Research state. Before
+     * 2026-12-30 every note ever saved was mirrored there in full, with one claim-evidence entry
+     * each, and every job not marked completed/cancelled/failed stayed in the operational state:
+     * channel 1579676663103357098 reached 1.35 MB (235 note blocks 0.55 MB, claim evidence
+     * 0.76 MB), more than a Codex context holds. Older notes stay in research_notes and history;
+     * the file keeps the newest ones and one line saying how to read the rest. */
+    memoryBlocks: z
+      .object({
+        /** Newest note blocks mirrored into MEMORY. */
+        notes: z.number().int().min(0).max(200).default(8),
+        /** Claim-evidence entries kept besides those of mirrored notes, newest first. */
+        claims: z.number().int().min(0).max(500).default(20),
+        /** Subagents and cluster jobs each listed in the operational state, newest first. */
+        operationalItems: z.number().int().min(1).max(200).default(20),
+      })
+      .strict()
+      .prefault({}),
     /** A short list of this channel's current research notes (date, title, id) in the lead's prompt,
      * so the lead sees that notes exist without searching. Titles only; the body is read with
      * research_status collection=notes id=<id>. Built by the harness for each lead run and never

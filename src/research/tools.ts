@@ -248,7 +248,13 @@ export async function researchTool(
       return researchManifest(store, sessionId, ctx.scope, raw);
     case 'research_note': {
       const { key, ...note } = schemas[name].parse(raw);
-      const saved = saveNote(store, sessionId, `${ctx.scope}:${key}`, note);
+      const saved = saveNote(
+        store,
+        sessionId,
+        `${ctx.scope}:${key}`,
+        note,
+        ctx.config.research.memoryBlocks,
+      );
       return { ...saved, claim: noteClaim(store, sessionId, saved.id) };
     }
     case 'research_delegate': {
@@ -440,7 +446,8 @@ export async function researchTool(
         input.offset,
       );
       if (collection === 'notes') {
-        if (input.refresh) await refreshClaimEvidence(store, sessionId, signal);
+        if (input.refresh)
+          await refreshClaimEvidence(store, sessionId, signal, ctx.config.research.memoryBlocks);
         return rows.map((r) => ({
           ...r,
           ...noteRevisions(store, sessionId, r.id),

@@ -109,6 +109,8 @@ Submission tags the job `--comment=clawstrum:<record-id>` and starts a watch. If
 
 Each lead run gets a list of the channel's current notes (`- <date> <title> (id <id>)`), newest first, limited by `research.notesIndex`. Subagents don't get it. Read a note with `research_status collection=notes id=<id>`, and search with `query="width sweep"` (every word must match). `current=true` leaves out replaced notes.
 
+A saved note is also copied into MEMORY / Research state. Only the newest `memoryBlocks.notes` copies stay there; older ones are removed on the next write, and one line says how many older notes exist and how to read them. The notes stay in the database. The claim-evidence block lists the claims of the copied notes plus the newest `memoryBlocks.claims` others, and the operational state lists only subagents and jobs that are not ended, newest `memoryBlocks.operationalItems` of each. MEMORY is still sent to the lead in full.
+
 ## Recall
 
 On Claude, when the lead calls `Grep`, `Glob`, `WebSearch` or `research_delegate`, a hook searches the conversation's history for records sharing two or more of the search terms, and returns up to `recall.maxHits` excerpts with record ids, at most `recall.maxNotices` times per run. It never blocks a call and doesn't run in subagents or on Codex and Gemini. Recalls are logged as `research_recall` events. `clawstrum history index` indexes older records.
@@ -176,6 +178,9 @@ All fields are under `research`. Missing fields get their defaults.
 | `notesIndex.enabled`                  | `true`                | List current notes in the lead's prompt                                                            |
 | `notesIndex.maxItems`                 | `40`                  | Most notes listed                                                                                  |
 | `notesIndex.maxChars`                 | `4000`                | Size limit of the list                                                                             |
+| `memoryBlocks.notes`                  | `8`                   | Newest notes copied into MEMORY                                                                    |
+| `memoryBlocks.claims`                 | `20`                  | Claim-evidence entries kept besides those of copied notes                                          |
+| `memoryBlocks.operationalItems`       | `20`                  | Subagents and jobs each listed in the operational state                                            |
 | `messageRecall.enabled`               | `true`                | Message recall. Needs a Jev key                                                                    |
 | `messageRecall.candidates`            | `24`                  | Notes sent to Jev per run                                                                          |
 | `messageRecall.threshold`             | `0.78`                | Lowest Jev score that gets pasted                                                                  |
