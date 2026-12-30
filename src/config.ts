@@ -160,6 +160,20 @@ const schema = z
             // for 24 hours (at most one notice per pass per 24 hours). Empty turns the notice off;
             // `clawstrum performance` still lists the pass as `maintenance_blocked`.
             alertChannelId: z.string().default(''),
+            // Largest memory-pass prompt (JSON bytes) sent to a Claude or Codex model. Over it, the
+            // chunk is made smaller and read-only context is cut, then harness blocks are left out
+            // and put back after the reply (consolidation.ts fitPrompt); memory text is never cut.
+            // Measured 2026-12-30: about 2.2 bytes per token (a 3.3 MB prompt was ~1.5M tokens).
+            // claude: 1,500,000 bytes is about 680k tokens, under the 1M-token window with margin;
+            // use about 400000 for a model with a 200k window. codex: 500,000 bytes is about 230k
+            // tokens and under Codex's 1,048,576-character input limit. Gemini keeps its own limits.
+            maxPromptBytes: z
+              .object({
+                claude: z.number().int().min(20000).max(20000000).default(1500000),
+                codex: z.number().int().min(20000).max(20000000).default(500000),
+              })
+              .strict()
+              .prefault({}),
           })
           .strict()
           .prefault({}),

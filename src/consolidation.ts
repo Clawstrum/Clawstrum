@@ -449,17 +449,60 @@ function skipToTail(
     before = rows.at(-1)!.seq;
   }
 }
+/** A harness block whose text was left out of one maintenance request (see fitPrompt). */
+export interface FoldedBlock {
+  /** The whole block, start and end markers included, as it is in the memory this pass edits. */
+  original: string;
+  /** Section it is put back into when the reply drops it. */
+  section: string;
+  /** The block is in the memory this pass edits, so a reply that drops it gets it back. */
+  required: boolean;
+}
+const blockStart = (name: string) => `<!-- clawstrum:${name}:start -->`;
+const blockEnd = (name: string) => `<!-- clawstrum:${name}:end -->`;
+/** Start and end offsets of the first complete block `name` in `text`, end marker included. */
+function findBlock(text: string, name: string, from = 0): [number, number] | undefined {
+  const a = text.indexOf(blockStart(name), from);
+  if (a < 0) return undefined;
+  const b = text.indexOf(blockEnd(name), a);
+  return b < 0 ? undefined : [a, b + blockEnd(name).length];
+}
+/** Complete harness blocks of `text`, by name, first copy of each name. */
+function harnessBlocks(text: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const m of text.matchAll(/<!-- clawstrum:([^\s>]+?):start -->/g)) {
+    if (out.has(m[1]!)) continue;
+    const range = findBlock(text, m[1]!);
+    if (range) out.set(m[1]!, text.slice(range[0], range[1]));
+  }
+  return out;
+}
+/** Bytes a string adds to JSON: escaping is per character, so a substring's share is exact. */
+const jsonBytes = (text: string) => Buffer.byteLength(JSON.stringify(text)) - 2;
 /**
  * Cut the read-only context of a maintenance prompt until `JSON.stringify` of it is at most `limit`
  * bytes. Order, least needed first: the group instructions (the same text is in
  * applicableInstructions), group memory, applicableInstructions, the shared memory, claim
- * evidence, retrieved evidence, and, in a rebase, the memory documents that are the source. The
- * existing memory and a history chunk are never cut, so coverage stays exact; if they alone are over
- * the limit the prompt is returned over it and the provider call fails with a clear error.
+ * evidence, retrieved evidence, the previous rejected reply, and, in a rebase, the shared memory
+ * document. The existing memory, a rebase's own memory document (the one this pass rewrites) and a
+ * history chunk are never cut, so coverage stays exact and no memory text is lost.
  * Measured 2026-12-05: a 628 KB prompt on agy was cut in the middle, and agy read the spill file in
  * 46,000-byte pieces until the tool budget ended (freeagents_sophia, 12 failed hourly passes).
+ *
+ * When `folded` is given and the prompt is still over the limit, harness blocks (notes, claim
+ * evidence and the other `<!-- clawstrum:NAME:start -->` blocks the harness writes) in the existing
+ * memory and in a rebase's own document are replaced by a one-line placeholder, largest first,
+ * until it fits. Their full text goes into `folded`, and restoreFoldedBlocks puts it back into the
+ * reply verbatim, so a folded block is never shortened or lost. Measured 2026-12-30: one channel's
+ * 3.3 MB prompt (about 1.5M tokens, limit 1M) was mostly harness blocks (a 763 KB claim-evidence
+ * block and 235 note blocks of 550 KB); the text the memory model wrote was about 43 KB. If the
+ * prompt is still over the limit with every block folded, it is returned over it and the call fails.
  */
-export function fitPrompt<T extends Record<string, any>>(payload: T, limit?: number): T {
+export function fitPrompt<T extends Record<string, any>>(
+  payload: T,
+  limit?: number,
+  folded?: Map<string, FoldedBlock>,
+): T {
   if (!limit) return payload;
   const out: Record<string, any> = { ...payload };
   const size = () => Buffer.byteLength(JSON.stringify(out));
@@ -478,11 +521,11 @@ export function fitPrompt<T extends Record<string, any>>(payload: T, limit?: num
         .replace(/\uFFFD+$/, '') + marker
     );
   };
-  const each = (key: string, field: string, lastFirst = false) => {
+  const each = (key: string, field: string, lastFirst = false, from = 0) => {
     if (!Array.isArray(out[key])) return;
     // Replace one item at a time, so the next one is cut only by what is still over.
     out[key] = [...out[key]];
-    const order = out[key].map((_: unknown, index: number) => index);
+    const order = out[key].map((_: unknown, index: number) => index).slice(from);
     for (const index of lastFirst ? order.reverse() : order) {
       const item = out[key][index];
       if (size() <= limit || typeof item?.[field] !== 'string') continue;
@@ -503,10 +546,119 @@ export function fitPrompt<T extends Record<string, any>>(payload: T, limit?: num
     cut.push('claimEvidence');
   }
   each('retrievedEvidence', 'content');
-  // The last part is the shared memory, which this pass does not edit; the channel's own comes first.
-  if (out.rebasing) each('sourceParts', 'text', true);
+  // The previous reply is archived as a consolidation attempt; the validation error stays whole.
+  if (typeof out.previousResponse === 'string')
+    out.previousResponse = shrink(out.previousResponse, 'previousResponse');
+  // The first part is the memory this pass rewrites and is never cut: a reply keeps only what it
+  // was shown. The later part (the shared memory, in a channel pass) is read-only here.
+  if (out.rebasing) each('sourceParts', 'text', true, 1);
+  if (folded && size() > limit) fold(out, limit, size(), folded, cut);
   if (cut.length) out.contextCut = cut;
   return out as T;
+}
+const FOLD_NOTE =
+  'Left out of this request to fit the provider limit; the harness puts the full text back after your reply. Keep this block with its two marker lines.';
+/** Replace harness blocks by placeholders, largest first, until `size` is at most `limit`. */
+function fold(
+  out: Record<string, any>,
+  limit: number,
+  size: number,
+  folded: Map<string, FoldedBlock>,
+  cut: string[],
+): void {
+  const memory: Record<string, string> =
+    out.existingCurrentMemory && typeof out.existingCurrentMemory === 'object'
+      ? { ...out.existingCurrentMemory }
+      : {};
+  const own =
+    out.rebasing && Array.isArray(out.sourceParts) && typeof out.sourceParts[0]?.text === 'string'
+      ? (out.sourceParts[0] as { text: string })
+      : undefined;
+  let ownText = own?.text ?? '';
+  const found = new Map<string, FoldedBlock>();
+  // In a rebase the pass rewrites the current document, so its copy of a block is the one kept;
+  // a block only in the older provisional summary is not required (the harness removed it).
+  // Section of each block in the document, so a dropped one goes back where it was.
+  let sections: Array<{ name: string; body: number; end: number }> = [];
+  try {
+    if (own) sections = parseMemory(ownText).sections;
+  } catch {
+    sections = [];
+  }
+  const sectionAt = (offset: number) =>
+    sections.find((section) => section.body <= offset && offset < section.end)?.name ??
+    'Research state';
+  for (const [name, original] of harnessBlocks(ownText))
+    found.set(name, { original, section: sectionAt(ownText.indexOf(original)), required: true });
+  for (const [section, text] of Object.entries(memory))
+    for (const [name, original] of harnessBlocks(text)) {
+      const known = found.get(name);
+      if (known) known.section = section;
+      else found.set(name, { original, section, required: !own });
+    }
+  const order = [...found.entries()].sort(
+    (a, b) => Buffer.byteLength(b[1].original) - Buffer.byteLength(a[1].original),
+  );
+  for (const [name, block] of order) {
+    if (size <= limit) break;
+    const body = block.original.slice(blockStart(name).length, -blockEnd(name).length);
+    const title = (body.split('\n').find((line) => line.trim()) ?? '').trim().slice(0, 160);
+    const stub = `${blockStart(name)}\n[Harness block ${name}, ${Buffer.byteLength(block.original)} bytes${title ? `, first line: ${title}` : ''}. ${FOLD_NOTE}]\n${blockEnd(name)}`;
+    const replace = (text: string) => {
+      const range = findBlock(text, name);
+      if (!range) return text;
+      size -= jsonBytes(text.slice(range[0], range[1])) - jsonBytes(stub);
+      return text.slice(0, range[0]) + stub + text.slice(range[1]);
+    };
+    for (const section of Object.keys(memory)) memory[section] = replace(memory[section]!);
+    if (own) ownText = replace(ownText);
+    folded.set(name, block);
+  }
+  if (!folded.size) return;
+  if (out.existingCurrentMemory && typeof out.existingCurrentMemory === 'object')
+    out.existingCurrentMemory = memory;
+  if (own) out.sourceParts = [{ ...own, text: ownText }, ...out.sourceParts.slice(1)];
+  cut.push(`foldedHarnessBlocks:${folded.size}`);
+}
+/**
+ * Put folded harness blocks back into a memory reply verbatim. A placeholder the reply kept is
+ * replaced by the full block; a required block the reply dropped or broke is added back at the end
+ * of its section. Returns the names of the blocks added back that way.
+ */
+export function restoreFoldedBlocks(
+  sections: Record<string, string>,
+  folded: Map<string, FoldedBlock>,
+): string[] {
+  const added: string[] = [];
+  for (const [name, block] of folded) {
+    let placed = false;
+    for (const section of Object.keys(sections)) {
+      let text = sections[section]!;
+      // The first copy becomes the full block; a later copy of the same block is removed.
+      for (let range = findBlock(text, name); range; ) {
+        const replacement = placed ? '' : block.original;
+        text = text.slice(0, range[0]) + replacement + text.slice(range[1]);
+        placed = true;
+        range = findBlock(text, name, range[0] + replacement.length);
+      }
+      sections[section] = text;
+    }
+    if (placed) continue;
+    // A broken copy: drop its stray markers and placeholder line before adding the block back.
+    for (const section of Object.keys(sections))
+      sections[section] = sections[section]!.split(blockStart(name))
+        .join('')
+        .split(blockEnd(name))
+        .join('')
+        .split('\n')
+        .filter((line) => !line.includes(`[Harness block ${name},`))
+        .join('\n');
+    if (!block.required) continue;
+    const target = block.section in sections ? block.section : 'Research state';
+    sections[target] = `${(sections[target] ?? '').trimEnd()}\n\n${block.original}`.trim();
+    added.push(name);
+  }
+  return added;
 }
 
 /** Fields that are input data, not the task, and go in the system prompt of a provider that has one. */
@@ -538,6 +690,7 @@ export function splitPrompt(
   payload: Record<string, any>,
   messageLimit: number | undefined,
   contextLimit: number,
+  folded?: Map<string, FoldedBlock>,
 ): { message: Record<string, any>; context?: Record<string, any> } {
   const message: Record<string, any> = { ...payload };
   const context: Record<string, any> = {};
@@ -565,6 +718,7 @@ export function splitPrompt(
   const fitted = fitPrompt(
     'sourceParts' in context ? { ...context, rebasing: message.rebasing } : context,
     contextLimit,
+    folded,
   );
   return { message, context: fitted };
 }
@@ -1146,6 +1300,8 @@ export async function consolidateMemory(input: {
           validationError,
           previousResponse,
         };
+        // Harness blocks left out of this request to fit the limit; restored into the reply below.
+        const folded = new Map<string, FoldedBlock>();
         const instructions =
           CONSOLIDATION_INSTRUCTIONS +
           (review ? MEMORY_REVIEW_INSTRUCTIONS : daily ? DAILY_CONSOLIDATION_INSTRUCTIONS : '');
@@ -1157,12 +1313,13 @@ export async function consolidateMemory(input: {
                 Buffer.byteLength(instructions) -
                 Buffer.byteLength(MAINTENANCE_CONTEXT_HEAD) -
                 1000,
+              folded,
             )
           : undefined;
         const raw = await input.call({
           id: attempt,
           prompt: JSON.stringify(
-            split ? split.message : fitPrompt(fullRequest, input.maxPromptBytes),
+            split ? split.message : fitPrompt(fullRequest, input.maxPromptBytes, folded),
           ),
           instructions: split?.context
             ? `${instructions}\n\n${MAINTENANCE_CONTEXT_HEAD}\n${JSON.stringify(split.context)}`
@@ -1209,6 +1366,16 @@ export async function consolidateMemory(input: {
               }
             }
             result = responseSchema.parse(decoded);
+            // Before anything reads the sections: a folded block is back in full, never lost.
+            if (folded.size) {
+              const restored = restoreFoldedBlocks(result.sections, folded);
+              if (restored.length && sessionId)
+                store.event(sessionId, null, 'maintenance_blocks_restored', {
+                  chunk: chunkId,
+                  folded: folded.size,
+                  addedBack: restored,
+                });
+            }
             result.sources = result.sources.map(sourceId);
             for (const resolution of result.resolvedWork ?? [])
               resolution.source = sourceId(resolution.source);
