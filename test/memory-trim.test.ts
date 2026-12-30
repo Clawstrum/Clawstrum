@@ -117,7 +117,7 @@ test('researchState applies the caps to an existing oversized file on the next w
   const ids = saveNotes(f, 30, limits(100, 100));
   assert.equal(noteBlockIds(researchSection(f)).length, 30);
   assert.equal(claimRows(f).length, 30);
-  researchState(f.store, f.session.id, 12000, limits(8, 20));
+  researchState(f.store, f.session.id, 12000, undefined, limits(8, 20));
   const text = researchSection(f);
   assert.deepEqual(new Set(noteBlockIds(text)), new Set(ids.slice(22)));
   assert.equal(claimRows(f).length, 28);
@@ -182,7 +182,7 @@ test('operational state lists only jobs that are not ended, newest first up to t
   insertJob(f, 6, 'prepared');
   insertJob(f, 7, 'unknown');
   for (let i = 10; i < 15; i++) insertJob(f, i, 'watching', Date.now(), 'y'.repeat(2000));
-  researchState(f.store, f.session.id, 12000, limits(8, 20, 4));
+  researchState(f.store, f.session.id, 12000, undefined, limits(8, 20, 4));
   const state = opState(f);
   assert.deepEqual(
     state.jobs.map((j: { id: string }) => j.id),
@@ -190,7 +190,7 @@ test('operational state lists only jobs that are not ended, newest first up to t
   );
   assert.equal(state.jobsNotListed, 3, 'prepared (fresh), unknown and one watching left out');
   assert.ok(state.jobs[0].observation_json.length < 500, 'long observation truncated');
-  researchState(f.store, f.session.id, 12000, limits(8, 20, 20));
+  researchState(f.store, f.session.id, 12000, undefined, limits(8, 20, 20));
   assert.deepEqual(
     opState(f).jobs.map((j: { id: string }) => j.id),
     ['job-6', 'job-7', 'job-10', 'job-11', 'job-12', 'job-13', 'job-14'],
