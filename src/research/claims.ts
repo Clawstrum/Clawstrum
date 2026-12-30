@@ -5,7 +5,8 @@ import { archiveRecord, historyHash, type HistoryRecord } from '../history.js';
 import { ensureMemory, observeMemory, updateMemory } from '../memory.js';
 import { requestMemoryReview } from '../memory-review.js';
 import { claimSchema, fingerprint, type Claim, type Observation } from './evidence.js';
-import { repairManagedMarkers } from '../managed-blocks.js';
+import { repairManagedMarkers, noteBlockIds } from '../managed-blocks.js';
+import { DEFAULT_MEMORY_LIMITS, type MemoryBlockLimits } from './memory-limits.js';
 
 export interface ClaimRecord {
   spec: Claim;
@@ -125,12 +126,13 @@ export async function refreshClaimEvidence(
   store: Store,
   session: string,
   signal?: AbortSignal,
+  limits: MemoryBlockLimits = DEFAULT_MEMORY_LIMITS,
 ): Promise<void> {
   signal?.throwIfAborted();
   let jobs = pending.get(store);
   if (!jobs) pending.set(store, (jobs = new Map()));
   if (jobs.has(session)) return jobs.get(session)!;
-  const task = refresh(store, session, signal);
+  const task = refresh(store, session, signal, limits);
   jobs.set(session, task);
   try {
     await task;
@@ -138,10 +140,15 @@ export async function refreshClaimEvidence(
     jobs.delete(session);
   }
 }
-async function refresh(store: Store, session: string, signal?: AbortSignal) {
+async function refresh(
+  store: Store,
+  session: string,
+  signal: AbortSignal | undefined,
+  limits: MemoryBlockLimits,
+) {
   const claims = claimIndex(store, session);
   if (!claims.length) {
-    renderClaimStatus(store, session);
+    renderClaimStatus(store, session, limits);
     return;
   }
   const cache = new Map<string, Promise<Observation>>();
@@ -202,9 +209,18 @@ async function refresh(store: Store, session: string, signal?: AbortSignal) {
         );
     }
   }
-  renderClaimStatus(store, session);
+  renderClaimStatus(store, session, limits);
 }
-export function renderClaimStatus(store: Store, session: string) {
+/**
+ * Writes the claim-evidence block. Only the claims of notes whose block is still in MEMORY, plus the
+ * newest `limits.claims` others, are listed; every claim stays in metadata, is still refreshed by
+ * refreshClaimEvidence, and still requests a memory review when its evidence changes.
+ */
+export function renderClaimStatus(
+  store: Store,
+  session: string,
+  limits: MemoryBlockLimits = DEFAULT_MEMORY_LIMITS,
+) {
   const claims = claimIndex(store, session);
   if (
     !claims.length &&
@@ -229,7 +245,14 @@ export function renderClaimStatus(store: Store, session: string) {
     b = body.indexOf(end);
   if (a < 0 !== b < 0 || (a >= 0 && (b < a || body.indexOf(begin, a + begin.length) >= 0)))
     throw new Error('Ambiguous claim evidence block');
-  const rows = claims.map((c) => ({
+  const mirrored = new Set(noteBlockIds(body));
+  const others = claims.filter((c) => !mirrored.has(c.noteId));
+  const recent = new Set(
+    others.slice(Math.max(0, others.length - limits.claims)).map((c) => c.noteId),
+  );
+  const listed = claims.filter((c) => mirrored.has(c.noteId) || recent.has(c.noteId));
+  const omitted = claims.length - listed.length;
+  const rows = listed.map((c) => ({
     noteId: c.noteId,
     subject: c.spec.subject,
     scope: c.spec.scope,
@@ -239,7 +262,7 @@ export function renderClaimStatus(store: Store, session: string) {
     sources: c.spec.sources,
   }));
   const block = claims.length
-    ? `${begin}\n#### Claim evidence status\n\nSource fingerprints are last-observed provenance, not live verification or scientific truth. Use research_status collection=notes refresh=true when current dependency verification is needed. Changed/unavailable evidence requires verification before relying on the affected claim. Values remain in current memory; history:note:<noteId> preserves their recorded form.\n\n\`\`\`json\n${JSON.stringify(rows, null, 2)}\n\`\`\`\n${end}`
+    ? `${begin}\n#### Claim evidence status\n\nSource fingerprints are last-observed provenance, not live verification or scientific truth. Use research_status collection=notes refresh=true when current dependency verification is needed. Changed/unavailable evidence requires verification before relying on the affected claim. Values remain in current memory; history:note:<noteId> preserves their recorded form.${omitted ? ` Listed: claims of the notes copied above and the newest ${limits.claims} others; ${omitted} older claims are kept in the database (research_status collection=notes id=<noteId>).` : ''}\n\n\`\`\`json\n${JSON.stringify(rows, null, 2)}\n\`\`\`\n${end}`
     : '';
   const updated =
     a >= 0 ? body.slice(0, a) + block + body.slice(b + end.length) : body + '\n\n' + block;

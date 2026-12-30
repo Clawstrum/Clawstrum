@@ -117,3 +117,34 @@ export function repairManagedMarkers(
 export function markersPaired(text: string): boolean {
   return repairManagedMarkers(text).repairs.length === 0;
 }
+
+/** The ids of the complete `note:<id>` blocks in `text`, in file order. */
+export function noteBlockIds(text: string): string[] {
+  const ids: string[] = [];
+  for (const m of text.matchAll(/<!-- clawstrum:note:([^\s>]+?):start -->/g)) {
+    const id = m[1]!;
+    if (text.indexOf(`<!-- clawstrum:note:${id}:end -->`, m.index!) > 0) ids.push(id);
+  }
+  return ids;
+}
+
+/**
+ * Replaces the body of block `name` with `content`, appends the block when it is missing, or removes
+ * it (with the blank lines around it) when `content` is null. The caller has already repaired stray
+ * markers; a block whose end comes before its start is left alone.
+ */
+export function setManagedBlock(text: string, name: string, content: string | null): string {
+  const begin = `<!-- clawstrum:${name}:start -->`,
+    end = `<!-- clawstrum:${name}:end -->`;
+  const a = text.indexOf(begin),
+    b = a >= 0 ? text.indexOf(end, a) : -1;
+  if (a >= 0 && b < 0) return text;
+  if (content === null) {
+    if (a < 0) return text;
+    const before = text.slice(0, a).replace(/\s*$/, '');
+    const after = text.slice(b + end.length).replace(/^\s*/, '');
+    return before && after ? `${before}\n\n${after}` : before || after;
+  }
+  const block = `${begin}\n${content}\n${end}`;
+  return a >= 0 ? text.slice(0, a) + block + text.slice(b + end.length) : `${text}\n\n${block}`;
+}

@@ -335,7 +335,8 @@ export function buildContext(
   };
   ensureMemory(store, null, DEFAULT_AGENTS);
   ensureMemory(store, session.id);
-  if (research?.enabled) researchState(store, session.id, research.stateChars, timeZone);
+  if (research?.enabled)
+    researchState(store, session.id, research.stateChars, timeZone, research.memoryBlocks);
   observeMemory(store, null);
   observeMemory(store, session.id);
   const skills = readSkills([
