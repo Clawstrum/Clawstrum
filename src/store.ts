@@ -287,6 +287,11 @@ export class Store {
             active INTEGER NOT NULL DEFAULT 0, since INTEGER, ask TEXT, report TEXT, off_at INTEGER,
             off_reason TEXT, updated_at INTEGER NOT NULL);
         `);
+          // Slack's catch-up position per conversation (src/slack.ts), next to discord_cursors,
+          // which keeps its rows. Additive, no version bump: an older daemon ignores the table.
+          this.db.exec(
+            'CREATE TABLE IF NOT EXISTS slack_cursors (conversation_id TEXT PRIMARY KEY, ts TEXT NOT NULL)',
+          );
           // Lookup tables for the inbound-history search, the newest events of a run and history
           // character counts (see src/lookups.ts). Tables and triggers only, no table scan, so this
           // is quick on the live store. Additive, no version bump.

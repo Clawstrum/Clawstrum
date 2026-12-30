@@ -13,6 +13,16 @@ import { accountSchema, validateAccounts } from './account-schema.js';
 import { loadAccountRegistry, registryPath, setAccountTokens } from './account-registry.js';
 
 const snowflake = z.string().regex(/^\d{5,25}$/);
+/** A Slack channel, private channel or direct message (C…, G…, D…). */
+const slackChannel = z
+  .string()
+  .regex(/^[CDG][A-Z0-9]{2,40}$/, 'Use a Slack channel ID such as C0123ABCD');
+/** A Slack user (U…, W…). */
+const slackUser = z
+  .string()
+  .regex(/^[UW][A-Z0-9]{2,40}$/, 'Use a Slack member ID such as U0123ABCD');
+/** Where conversations come from. Absent means Discord only, as before Slack support. */
+export const chatPlatforms = ['discord', 'slack'] as const;
 const schema = z
   .object({
     version: z.literal(1),
@@ -23,7 +33,8 @@ const schema = z
     discord: z
       .object({
         tokenEnv: z.string().default('DISCORD_BOT_TOKEN'),
-        ownerIds: z.array(snowflake).min(1),
+        // At least one when Discord is a platform; checked below, since a Slack-only setup has none.
+        ownerIds: z.array(snowflake),
         guildId: snowflake.optional(),
         applicationId: snowflake.optional(),
         channelIds: z.array(snowflake).default([]),
@@ -54,9 +65,30 @@ const schema = z
           .prefault({}),
       })
       .strict(),
+    platforms: z.array(z.enum(chatPlatforms)).min(1).optional(),
+    slack: z
+      .object({
+        /** Environment variable with the bot token (xoxb-…). */
+        botTokenEnv: z.string().default('SLACK_BOT_TOKEN'),
+        /** Environment variable with the app-level token (xapp-…) Socket Mode connects with. */
+        appTokenEnv: z.string().default('SLACK_APP_TOKEN'),
+        ownerIds: z.array(slackUser).min(1),
+        channelIds: z.array(slackChannel).default([]),
+        noticeChannelId: slackChannel.optional(),
+        plainDashes: z.boolean().default(true),
+        allowDMs: z.boolean().default(true),
+        newConversationLookbackMs: z.number().int().min(0).default(86400000),
+        allowAllSenders: z.boolean().default(false),
+        respondToBots: z.boolean().default(false),
+        mentionOnlyWithBots: z.boolean().default(true),
+        /** How often to re-read conversations for messages Socket Mode did not deliver. */
+        recoveryIntervalMs: z.number().int().min(60000).max(86400000).default(300000),
+      })
+      .strict()
+      .optional(),
     review: z
       .object({
-        channelId: snowflake.optional(),
+        channelId: z.union([snowflake, slackChannel]).optional(),
         at: z
           .string()
           .regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use a 24-hour HH:MM time')
@@ -283,10 +315,32 @@ const schema = z
         message: "mcpServers.clawstrum is reserved for Clawstrum's own tools",
         path: ['mcpServers', 'clawstrum'],
       });
-    if (c.review.channelId && !c.discord.channelIds.includes(c.review.channelId))
+    const platforms = c.platforms ?? ['discord'];
+    if (platforms.includes('discord') && !c.discord.ownerIds.length)
+      ctx.addIssue({
+        code: 'too_small',
+        origin: 'array',
+        minimum: 1,
+        inclusive: true,
+        message: 'Too small: expected array to have >=1 items',
+        path: ['discord', 'ownerIds'],
+      });
+    if (platforms.includes('slack') && !c.slack)
       ctx.addIssue({
         code: 'custom',
-        message: 'review.channelId must also be listed in discord.channelIds',
+        message: 'platforms includes slack, so a slack section is required',
+        path: ['slack'],
+      });
+    if (
+      c.review.channelId &&
+      !c.discord.channelIds.includes(c.review.channelId) &&
+      !c.slack?.channelIds.includes(c.review.channelId)
+    )
+      ctx.addIssue({
+        code: 'custom',
+        message: c.slack
+          ? 'review.channelId must also be listed in discord.channelIds or slack.channelIds'
+          : 'review.channelId must also be listed in discord.channelIds',
         path: ['review', 'channelId'],
       });
     // Posting a Clawstrum message into the dashboard, or an operator question there, must never
@@ -324,6 +378,12 @@ const schema = z
  * file curation. Only explicit model routing and opt-out preferences carry forward. */
 export const configSchema = z.preprocess((value: any) => {
   if (!value || typeof value !== 'object') return value;
+  // A Slack-only setup has no discord section; Discord code still reads its (empty) defaults.
+  if (value.discord === undefined) {
+    const platforms = value.platforms ?? (value.slack !== undefined ? ['slack'] : undefined);
+    if (Array.isArray(platforms) && !platforms.includes('discord'))
+      value = { ...value, platforms, discord: { ownerIds: [] } };
+  }
   const legacy = value.research?.consolidator;
   if (!legacy) return value;
   const inherited: Record<string, unknown> = {};
@@ -391,6 +451,10 @@ export function normalizeConfig(home: string, value: unknown): Config {
   // Custom key names the secret pattern misses stay out of agent environments too.
   rememberSecretName(decisionKeyEnv(config.decisions));
   rememberSecretName(config.decisions.openrouter.apiKeyEnv);
+  if (config.slack) {
+    rememberSecretName(config.slack.botTokenEnv);
+    rememberSecretName(config.slack.appTokenEnv);
+  }
   for (const a of config.accounts) {
     if (a.tokenEnv) rememberSecretName(a.tokenEnv);
     a.home = canonicalPath(
@@ -412,11 +476,20 @@ export function reloadChannelIds(
   home: string,
   config: Config,
 ): { added: string[]; removed: string[] } {
-  const next = readConfig(home, { applyTokens: false }).discord.channelIds;
-  const current = config.discord.channelIds;
-  const added = next.filter((id) => !current.includes(id));
-  const removed = current.filter((id) => !next.includes(id));
-  if (added.length || removed.length) current.splice(0, current.length, ...next);
+  const fresh = readConfig(home, { applyTokens: false });
+  const added: string[] = [];
+  const removed: string[] = [];
+  const lists: Array<[string[], string[]]> = [
+    [fresh.discord.channelIds, config.discord.channelIds],
+  ];
+  if (fresh.slack && config.slack) lists.push([fresh.slack.channelIds, config.slack.channelIds]);
+  for (const [next, current] of lists) {
+    const add = next.filter((id) => !current.includes(id));
+    const remove = current.filter((id) => !next.includes(id));
+    if (add.length || remove.length) current.splice(0, current.length, ...next);
+    added.push(...add);
+    removed.push(...remove);
+  }
   return { added, removed };
 }
 /**
@@ -523,8 +596,51 @@ export function loadEnv(home: string): void {
   }
   process.loadEnvFile(filename);
 }
+/** The chat platforms this configuration starts. */
+export function configuredPlatforms(config: Config): Array<(typeof chatPlatforms)[number]> {
+  return config.platforms ?? ['discord'];
+}
+/** The main (therapy) channel: Discord's first channel, or Slack's when Discord is not used. */
+export function mainChannelId(config: Config): string | undefined {
+  const platforms = configuredPlatforms(config);
+  return (
+    (platforms.includes('discord') ? config.discord.channelIds[0] : undefined) ??
+    (platforms.includes('slack') ? config.slack?.channelIds[0] : undefined)
+  );
+}
+/** The channel that collects operator notices, if one is configured. */
+export function noticeChannelId(config: Config): string | undefined {
+  const platforms = configuredPlatforms(config);
+  return (
+    (platforms.includes('discord') ? config.discord.noticeChannelId : undefined) ??
+    (platforms.includes('slack') ? config.slack?.noticeChannelId : undefined)
+  );
+}
+/** Whether replies replace em and en dashes (per platform; Discord's setting when it is used). */
+export function plainDashes(config: Config): boolean {
+  return configuredPlatforms(config).includes('discord') || !config.slack
+    ? config.discord.plainDashes
+    : config.slack.plainDashes;
+}
 export function dashboardViewerIds(config: Config): string[] {
   return config.discord.dashboard.viewerIds ?? config.discord.ownerIds;
+}
+/** Slack's two tokens, removed from the environment like the Discord token. */
+export function takeSlackTokens(
+  config: Config,
+  env: NodeJS.ProcessEnv = process.env,
+): { botToken: string; appToken: string } {
+  if (!config.slack) throw new Error('Slack is not configured');
+  const { botTokenEnv, appTokenEnv } = config.slack;
+  const botToken = env[botTokenEnv];
+  const appToken = env[appTokenEnv];
+  if (!botToken || !appToken)
+    throw new Error(`Set ${botTokenEnv} and ${appTokenEnv} before starting`);
+  delete env[botTokenEnv];
+  delete env[appTokenEnv];
+  rememberSecret(botToken);
+  rememberSecret(appToken);
+  return { botToken, appToken };
 }
 // Provider runs, subagents, MCP servers and cluster jobs all inherit process.env; none needs the bot token.
 export function takeDiscordToken(config: Config, env: NodeJS.ProcessEnv = process.env): string {

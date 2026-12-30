@@ -16,28 +16,38 @@ import path from 'node:path';
 import type { Config } from './config.js';
 import { Store } from './store.js';
 import { Engine } from './engine.js';
-import { listTasks } from './scheduler.js';
-import type { Attachment, Inbound, Outbound, Session } from './types.js';
-import { formatSwitchArgument, getModelOverride, parseSwitchArgument } from './account-routing.js';
-import { normalizeMessageText, stripQuietMarker } from './message-text.js';
+import type { Attachment, Outbound } from './types.js';
+import { formatSwitchArgument } from './account-routing.js';
+import { normalizeMessageText } from './message-text.js';
 import { recordGroupChannel } from './groups/store.js';
-import { clearHeldInputs, heldInputsPreamble, holdInput } from './held-inputs.js';
-import { downloadAttachments } from './attachments.js';
-import { isVoice, transcribeVoiceNotes } from './voice.js';
-import { recordUserDecision } from './user-decisions.js';
+import {
+  ChatInbox,
+  Delivery,
+  acceptsSender,
+  groupReviewThread,
+  namesAnyOf,
+  permanentDeliveryError,
+  recoverTogether,
+  recoveryLog,
+  runCommand,
+  sendChunks,
+  splitMessage,
+  withRecoveryTimeout,
+  type ChatPlatform,
+  type GroupRoute,
+} from './chat.js';
 
-interface GroupRoute {
-  issue: string;
-  channel: string;
-  thread?: string;
-}
-export function groupReviewThread(store: Store, thread: string): GroupRoute | undefined {
-  const route = store.get<{ issue_id: string; channel_id: string }>(
-    "SELECT r.issue_id,r.channel_id FROM group_review_routes r JOIN group_issues i ON i.id=r.issue_id WHERE r.thread_id=? ORDER BY (i.status='open') DESC,i.updated_at DESC LIMIT 1",
-    thread,
-  );
-  return route ? { issue: route.issue_id, channel: route.channel_id, thread } : undefined;
-}
+// Shared chat code that tests and older callers import from this module.
+export {
+  Delivery,
+  RecoveryTimeout,
+  groupReviewThread,
+  parseCommand,
+  permanentDeliveryError,
+  sessionStatus,
+  splitMessage,
+} from './chat.js';
+
 const groupThreadFlights = new Map<string, Promise<string>>();
 const groupNoticeFlights = new Map<string, Promise<string | undefined>>();
 
@@ -92,39 +102,6 @@ async function describeNoticeSource(
     });
   }
   return { ...row, content: `${row.content} ${label} (ID ${channelId}).` };
-}
-
-/** A slow Discord route must not hold every other conversation's recovery behind it. */
-async function recoverTogether<T>(items: T[], work: (item: T) => Promise<void>): Promise<void> {
-  let next = 0;
-  const results = await Promise.allSettled(
-    Array.from({ length: Math.min(4, items.length) }, async () => {
-      while (next < items.length) await work(items[next++]!);
-    }),
-  );
-  const failed = results.find((result) => result.status === 'rejected');
-  if (failed?.status === 'rejected') throw failed.reason;
-}
-
-/** A recovery network call that did not answer within its limit. */
-export class RecoveryTimeout extends Error {}
-
-/** Bound one Discord REST call made by recovery. The call itself keeps running in discord.js
- * (it cannot be aborted), but the pass stops waiting for it. On 2026-12-10 the gateway dropped at
- * 15:16 and the pass that started 15:09:56 still sat in its discovery stage at 15:47, so every
- * later catch-up waited behind it and a 15:22 message was never recovered.
- */
-function withRecoveryTimeout<T>(work: Promise<T>, ms: number, what: string): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  // The losing call may still reject later; observe it so it is not an unhandled rejection.
-  work.catch(() => {});
-  return Promise.race([
-    work,
-    new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new RecoveryTimeout(`${what} timed out after ${ms} ms`)), ms);
-      timer.unref?.();
-    }),
-  ]).finally(() => clearTimeout(timer));
 }
 
 /** Centralize maintenance output without moving its source workspace or internal task.
@@ -202,71 +179,8 @@ export function accepts(
   channelId: string,
   parentId: string | null = null,
 ): boolean {
-  if (!config.discord.allowAllSenders && !config.discord.ownerIds.includes(userId)) return false;
-  if (!guildId) return config.discord.allowDMs;
-  if (config.discord.guildId && guildId !== config.discord.guildId) return false;
-  return (
-    config.discord.channelIds.includes(channelId) ||
-    (!!parentId && config.discord.channelIds.includes(parentId))
-  );
-}
-/** Split chat prose without dropping source whitespace or cutting a UTF-16 surrogate pair.
- * Recognize fenced lines, not inline backticks, and preserve the language on continuation parts.
- */
-export function splitMessage(text: string, limit = 1900): string[] {
-  if (!Number.isInteger(limit) || limit < 32) throw new Error('Message limit must be at least 32');
-  if (text.length <= limit) return [text];
-  type Fence = { marker: string; header: string };
-  const boundaries: Array<{ start: number; end: number; after?: Fence }> = [];
-  let fence: Fence | undefined;
-  for (const line of text.matchAll(/^ {0,3}(`{3,}|~{3,})([^\r\n]*)\r?(?:\n|$)/gm)) {
-    const marker = line[1]!;
-    const info = line[2]!;
-    // Extremely long delimiter/header lines cannot be kept intact in a bounded message.
-    // Preserve their text through ordinary splitting instead of getting stuck on the boundary.
-    if (line[0].length > limit / 3) continue;
-    if (fence) {
-      if (marker[0] !== fence.marker[0] || marker.length < fence.marker.length || info.trim())
-        continue;
-      fence = undefined;
-    } else {
-      if (marker[0] === '`' && info.includes('`')) continue;
-      fence = { marker, header: marker + info + '\n' };
-    }
-    boundaries.push({ start: line.index, end: line.index + line[0].length, after: fence });
-  }
-  const reserve = boundaries.reduce(
-    (max, b) => Math.max(max, (b.after?.marker.length ?? 0) + 1),
-    4,
-  );
-  const parts: string[] = [];
-  let offset = 0;
-  let next = 0;
-  let active: Fence | undefined;
-  while (offset < text.length) {
-    const prefix = active?.header ?? '';
-    const room = limit - prefix.length - reserve;
-    let end = Math.min(text.length, offset + room);
-    if (end < text.length) {
-      const cut = text.slice(offset, end);
-      const hasCode =
-        active || boundaries.some((b) => b.after && b.start >= offset && b.start < end);
-      const stop = hasCode
-        ? cut.lastIndexOf('\n')
-        : Math.max(cut.lastIndexOf('\n'), cut.lastIndexOf('. '), cut.lastIndexOf(' '));
-      if (stop > room / 3) end = offset + stop + 1;
-      const boundary = boundaries.find((b) => b.start < end && b.end > end);
-      if (boundary) end = boundary.start > offset ? boundary.start : boundary.end;
-      if (/[\uD800-\uDBFF]/.test(text[end - 1]!) && /[\uDC00-\uDFFF]/.test(text[end]!)) end--;
-    }
-    while (next < boundaries.length && boundaries[next]!.end <= end)
-      active = boundaries[next++]!.after;
-    let head = prefix + text.slice(offset, end);
-    if (active) head += '\n' + active.marker;
-    parts.push(head);
-    offset = end;
-  }
-  return parts;
+  if (guildId && config.discord.guildId && guildId !== config.discord.guildId) return false;
+  return acceptsSender(config.discord, userId, !guildId, channelId, parentId);
 }
 export type DeliveryPayload = {
   content: string;
@@ -339,50 +253,24 @@ export async function sendDelivery(
   send: (payload: DeliveryPayload) => Promise<{ id: string }>,
   plainDashes = false,
 ): Promise<string | undefined> {
-  const key = `discord-delivery:${row.id}`;
-  type Progress = { payloads: DeliveryPayload[]; remoteIds: string[] };
-  const progress = store.transaction(() => {
-    const old = store.get<{ value: string }>('SELECT value FROM metadata WHERE key=?', key);
-    if (old) return JSON.parse(old.value) as Progress;
-    const initial: Progress = {
-      payloads: deliveryPayloads(row, plainDashes, store.outboxVoice(row.id)),
-      remoteIds: [],
-    };
-    store.exec('INSERT INTO metadata(key,value) VALUES(?,?)', key, JSON.stringify(initial));
-    return initial;
-  });
-  for (let i = progress.remoteIds.length; i < progress.payloads.length; i++) {
-    // Apply at the final boundary too: tools and already-spooled replies bypass provider-result
-    // handling. Keep frozen chunk indexes/nonces intact when skipping a marker-only chunk.
-    let payload = progress.payloads[i]!;
-    const content = stripQuietMarker(payload.content);
-    let sent: { id: string } | undefined;
-    try {
-      sent =
-        content.trim() || payload.files.length ? await send({ ...payload, content }) : undefined;
-    } catch (error) {
-      if (!payload.flags || !permanentDeliveryError(error)) throw error;
-      // Discord refused the voice message (audio type, permission): post the clip once as a plain file. The
-      // fallback is persisted before sending, so a restart resumes it and never retries the voice message.
+  return sendChunks(
+    store,
+    `discord-delivery:${row.id}`,
+    () => deliveryPayloads(row, plainDashes, store.outboxVoice(row.id)),
+    send,
+    (payload, error): DeliveryPayload | undefined => {
+      if (!payload.flags || !permanentDeliveryError(error)) return undefined;
+      // Discord refused the voice message (audio type, permission): post the clip once as a plain file.
       const { attachment, name } = payload.files[0]!;
-      payload = {
+      return {
         content: '',
         files: [{ attachment, name }],
         nonce: createHash('sha256').update(`${row.id}#file`).digest('hex').slice(0, 24),
         enforceNonce: true,
         allowedMentions: { parse: [] },
       };
-      progress.payloads[i] = payload;
-      store.exec('UPDATE metadata SET value=? WHERE key=?', JSON.stringify(progress), key);
-      sent = await send(payload);
-    }
-    // The receipt must describe the text actually sent, including for old spools.
-    // Keep the original nonce/index and leave already-acknowledged chunks untouched.
-    progress.payloads[i] = { ...payload, content };
-    progress.remoteIds.push(sent?.id ?? '');
-    store.exec('UPDATE metadata SET value=? WHERE key=?', JSON.stringify(progress), key);
-  }
-  return progress.remoteIds.find(Boolean);
+    },
+  );
 }
 
 function unavailableThread(error: unknown): boolean {
@@ -592,107 +480,6 @@ export async function sendDiscordDelivery(
     return send();
   }
 }
-const DELIVERY_RETRY_WINDOW_MS = 24 * 60 * 60 * 1000;
-/** Discord rejected the request itself (bad payload, missing channel or access); retrying cannot help. */
-export function permanentDeliveryError(error: unknown): boolean {
-  const status = (error as { status?: unknown })?.status;
-  return (
-    typeof status === 'number' && status >= 400 && status < 500 && status !== 408 && status !== 429
-  );
-}
-export class Delivery {
-  private readonly active = new Set<string>();
-  constructor(
-    readonly store: Store,
-    readonly send: (channel: string, row: Outbound) => Promise<string | undefined>,
-  ) {}
-  async tick(now = Date.now()): Promise<void> {
-    // A hung route must not hold unrelated channel replies behind a global busy flag.
-    // pendingOutbox preserves ordering within each destination; active IDs prevent duplicate sends.
-    const rows = this.store
-      .pendingOutbox(now)
-      .filter((row) => !this.active.has(row.id))
-      .slice(0, Math.max(0, 16 - this.active.size));
-    await Promise.all(
-      rows.map(async (row) => {
-        this.active.add(row.id);
-        try {
-          const remote = await this.send(this.store.session(row.session_id).channel_id, row);
-          this.store.exec(
-            "UPDATE outbox SET status='sent',remote_id=? WHERE id=?",
-            remote ?? null,
-            row.id,
-          );
-          this.store.event(row.session_id, row.run_id, remote ? 'delivered' : 'notice_suppressed', {
-            outboxId: row.id,
-            remoteId: remote,
-          });
-        } catch (error) {
-          const attempts = row.attempts + 1;
-          // A fixed attempt count gave up after about four minutes, which drops a reply during
-          // a longer Discord or network outage. Only a rejected request or a day of retries fails.
-          const giveUp =
-            permanentDeliveryError(error) || now - row.created_at >= DELIVERY_RETRY_WINDOW_MS;
-          this.store.exec(
-            'UPDATE outbox SET attempts=?,available_at=?,status=? WHERE id=?',
-            attempts,
-            now + Math.min(300000, 1000 * 2 ** Math.min(attempts, 16)),
-            giveUp ? 'failed' : 'pending',
-            row.id,
-          );
-          this.store.event(row.session_id, row.run_id, 'delivery_error', String(error));
-        } finally {
-          this.active.delete(row.id);
-        }
-      }),
-    );
-  }
-}
-export function sessionStatus(store: Store, sessionId: string): string {
-  const s = store.session(sessionId);
-  const counts = store.all<{ status: string; n: number }>(
-    'SELECT status,count(*) n FROM inbound WHERE session_id=? GROUP BY status',
-    sessionId,
-  );
-  const last = store.get<{ status: string; error: string | null }>(
-    'SELECT status,error FROM runs WHERE session_id=? ORDER BY started_at DESC LIMIT 1',
-    sessionId,
-  );
-  const failedDelivery = store.get<{ n: number }>(
-    "SELECT count(*) n FROM outbox WHERE session_id=? AND status='failed'",
-    sessionId,
-  )!.n;
-  return [
-    `Session: ${s.id}`,
-    `Account: ${s.active_account ?? 'not started'}; preferred: ${s.preferred_account ?? 'automatic'}`,
-    `Model: ${s.active_model ?? 'not started'}; model override: ${modelOverrideText(store, s)}`,
-    counts.map((c) => `${c.status}: ${c.n}`).join(', '),
-    last ? `Last run: ${last.status}${last.error ? ` — ${last.error.slice(0, 500)}` : ''}` : '',
-    `Failed deliveries: ${failedDelivery}`,
-    `Workspace: ${s.workspace}`,
-  ]
-    .filter(Boolean)
-    .join('\n');
-}
-function modelOverrideText(store: Store, session: Session): string {
-  const override = getModelOverride(store, session.id);
-  if (!override) return 'none';
-  return override.account === session.preferred_account
-    ? `${override.model} on ${override.account}`
-    : `${override.model} on ${override.account} (inactive: preferred account is ${session.preferred_account ?? 'automatic'})`;
-}
-export function parseCommand(content: string): { command: string; argument?: string } | undefined {
-  const match =
-    /^!clawstrum(?:\s+(status|accounts|tasks|stop|reset|resume)|\s+(switch)\s+([a-zA-Z0-9_-]{1,80})(?:\s+(?:--model\s+)?([^\s-][^\s]{0,119}))?)?\s*$/.exec(
-      content,
-    );
-  return match
-    ? {
-        command: match[1] ?? match[2] ?? 'status',
-        argument: match[3] ? formatSwitchArgument(match[3], match[4]) : undefined,
-      }
-    : undefined;
-}
 export interface DiscordOptions {
   /** Acceptance runners sharing a bot must not alter its application commands. */
   registerCommands?: boolean;
@@ -703,8 +490,11 @@ export interface DiscordOptions {
   testWebhook?: { id: string; channelId: string; guildId: string };
   /** Time limit for each Discord REST call made by message recovery and discovery. Default 30 s. */
   recoveryCallTimeoutMs?: number;
+  /** With another chat platform running, the conversations whose outbox Discord delivers. */
+  owns?: (channelId: string) => boolean;
 }
-export class Discord {
+export class Discord implements ChatPlatform {
+  readonly platform = 'discord';
   readonly client = new Client({
     rest: { timeout: 10000, retries: 1 },
     intents: [
@@ -735,14 +525,24 @@ export class Discord {
   /** Per conversation: the recovery in flight. Two passes never read or move one cursor at once. */
   private readonly channelRecovery = new Map<string, Promise<void>>();
   private readonly pending = new Set<Promise<void>>();
-  /** Per channel session: a voice note still being transcribed. */
-  private readonly lanes = new Map<string, Promise<Attachment[]>>();
+  /** Commands, the shared-channel name check, voice notes and queueing (src/chat.ts). */
+  private readonly inbox: ChatInbox;
   constructor(
     readonly config: Config,
     readonly store: Store,
     readonly engine: Engine,
     readonly options: DiscordOptions = {},
   ) {
+    this.inbox = new ChatInbox(
+      config,
+      store,
+      engine,
+      () => ({
+        ownerIds: config.discord.ownerIds,
+        mentionOnlyWithBots: config.discord.mentionOnlyWithBots,
+      }),
+      (error) => this.report(error),
+    );
     const test = options.testWebhook;
     if (
       test &&
@@ -782,15 +582,18 @@ export class Discord {
     };
     this.client.on(Events.ShardReady, recover);
     this.client.on(Events.ShardResume, recover);
-    this.delivery = new Delivery(store, (id, row) =>
-      sendDiscordDelivery(
-        this.client,
-        store,
-        id,
-        row,
-        this.config.discord.plainDashes,
-        this.config.discord.noticeChannelId,
-      ),
+    this.delivery = new Delivery(
+      store,
+      (id, row) =>
+        sendDiscordDelivery(
+          this.client,
+          store,
+          id,
+          row,
+          this.config.discord.plainDashes,
+          this.config.discord.noticeChannelId,
+        ),
+      options.owns,
     );
     this.client.on(Events.MessageCreate, (message) => {
       if (this.closing) return;
@@ -841,17 +644,6 @@ export class Discord {
   private report(error: unknown): void {
     console.error(JSON.stringify({ level: 'error', event: 'discord', message: String(error) }));
   }
-  /** True once any other bot has posted in this channel; recorded the first time one does. */
-  private sharedWithBot(channelId: string, fromBot: boolean): boolean {
-    const key = `bot-peer:${channelId}`;
-    if (fromBot)
-      this.store.exec(
-        'INSERT OR IGNORE INTO metadata(key,value) VALUES(?,?)',
-        key,
-        String(Date.now()),
-      );
-    return !!this.store.get('SELECT 1 FROM metadata WHERE key=?', key);
-  }
   /** An @-mention of this bot or its role, a reply that pings it, or its name as a word. */
   private addressesMe(message: Message, text: string = message.content): boolean {
     const me = this.client.user;
@@ -859,58 +651,11 @@ export class Discord {
     if (message.mentions?.users?.has(me.id)) return true;
     const roles = message.guild?.members?.me?.roles?.cache;
     if (roles && message.mentions?.roles?.some((r) => roles.has(r.id))) return true;
-    const names = [me.username, this.config.name, message.guild?.members?.me?.displayName]
-      .filter((n): n is string => !!n && n.trim().length > 0)
-      .map((n) => n.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-    return names.some((n) =>
-      new RegExp(`(^|[^\\p{L}\\p{N}_])${n}($|[^\\p{L}\\p{N}_])`, 'iu').test(text),
-    );
-  }
-  /**
-   * Download and transcribe the audio on a message that is not yet queued (a voice note in a channel shared
-   * with another bot, where the words decide whether it is answered). Returns all the attachments, the audio
-   * ones with their local path and transcript, or untouched if anything failed. Never throws.
-   */
-  private async hearVoice(
-    message: Message,
-    session: Session,
-    attachments: Attachment[],
-  ): Promise<Attachment[]> {
-    try {
-      const voice = attachments.filter(isVoice);
-      const probe: Inbound = {
-        id: message.id,
-        session_id: session.id,
-        author: message.author.displayName,
-        content: '',
-        attachments: JSON.stringify(voice),
-        kind: 'user',
-        status: 'queued',
-        attempts: 0,
-        batch_id: null,
-        interruptions: 0,
-        available_at: 0,
-        created_at: message.createdTimestamp,
-      };
-      const signal = AbortSignal.timeout(25 * 60 * 1000);
-      const ready = await downloadAttachments(
-        this.store,
-        [probe],
-        session.workspace,
-        this.config.runtime.attachmentMaxBytes,
-        signal,
-        this.config.runtime.maxAttempts,
-        this.engine.refreshAttachment,
-      );
-      if (!ready.length) return attachments;
-      await transcribeVoiceNotes(this.store, ready, this.config.voice, session.workspace, signal);
-      const done = JSON.parse(probe.attachments) as Attachment[];
-      let i = 0;
-      return attachments.map((a) => (isVoice(a) ? (done[i++] ?? a) : a));
-    } catch (error) {
-      this.report(error);
-      return attachments;
-    }
+    return namesAnyOf(text, [
+      me.username,
+      this.config.name,
+      message.guild?.members?.me?.displayName,
+    ]);
   }
   private isAllowed(user: string, guild: string | null, channel: TextBasedChannel): boolean {
     return accepts(
@@ -920,39 +665,6 @@ export class Discord {
       channel.id,
       'parentId' in channel ? channel.parentId : null,
     );
-  }
-  private command(session: string, command: string, arg?: string, at = Date.now()): string {
-    if (command === 'tasks') return JSON.stringify(listTasks(this.store, session));
-    if (command === 'status') return sessionStatus(this.store, session);
-    if (command === 'accounts')
-      return this.config.accounts
-        .map((a) => {
-          const s = this.store.get<{ cooldown_until: number; disabled: number }>(
-            'SELECT * FROM accounts WHERE id=?',
-            a.id,
-          )!;
-          return `${a.id} (${a.provider}): ${s.disabled ? 'sign-in required' : s.cooldown_until > Date.now() ? `cooldown until ${new Date(s.cooldown_until).toISOString()}` : 'available'}`;
-        })
-        .join('\n');
-    if (
-      command === 'switch' &&
-      !this.config.accounts.some((a) => a.id === parseSwitchArgument(arg ?? null).account)
-    )
-      return 'Specify one of: ' + this.config.accounts.map((a) => a.id).join(', ');
-    const action = command === 'stop' ? 'cancel' : command;
-    if (!['switch', 'cancel', 'reset', 'resume'].includes(action))
-      return 'Commands: status, accounts, switch ACCOUNT [MODEL|default], stop, reset, resume';
-    this.store.exec(
-      'INSERT INTO controls(session_id,command,argument,created_at) VALUES(?,?,?,?)',
-      session,
-      action,
-      arg ?? null,
-      at,
-    );
-    const requested = command === 'switch' ? parseSwitchArgument(arg ?? null) : undefined;
-    return requested
-      ? `Switch requested: ${requested.account}${requested.model ? ` with model ${requested.model}` : ' with its own model'}. Active work will continue through a saved handoff.`
-      : `${command} requested.`;
   }
   private async onMessage(message: Message, acknowledge = true): Promise<void> {
     const test = this.options.testWebhook;
@@ -969,149 +681,40 @@ export class Discord {
       !this.isAllowed(message.author.id, message.guildId, message.channel)
     )
       return;
-    const groupRoute = groupReviewThread(this.store, message.channelId);
-    const session = this.store.ensureSession(groupRoute?.channel ?? message.channelId);
-    if (!groupRoute)
-      recordGroupChannel(
-        this.store,
-        session,
-        'name' in message.channel ? String(message.channel.name) : session.channel_id,
-        message.channel.isThread?.() ? message.channel.parentId : null,
-      );
-    const parsed = parseCommand(message.content);
-    if (parsed) {
-      if (
-        (!automated && message.author.bot) ||
-        !this.config.discord.ownerIds.includes(message.author.id)
-      )
-        return;
-      this.store.transaction(() => {
-        if (
-          !this.store.exec(
-            'INSERT OR IGNORE INTO command_receipts(message_id) VALUES(?)',
-            message.id,
-          ).changes
-        )
-          return;
-        const output = this.store.outbox(
-          session.id,
-          this.command(session.id, parsed.command, parsed.argument, message.createdTimestamp),
-          {
-            key: `command:${message.id}`,
-          },
-        );
-        if (groupRoute)
-          this.store.exec(
-            'INSERT OR REPLACE INTO metadata(key,value) VALUES(?,?)',
-            `group-output:${output}`,
-            JSON.stringify(groupRoute),
-          );
-      });
-      return;
-    }
-    let attachments: Attachment[] = [...message.attachments.values()].map((a) => ({
-      name: a.name,
-      url: a.url,
-      size: a.size,
-      contentType: a.contentType ?? undefined,
-    }));
-    if (!message.content.trim() && !attachments.length) return;
-    // In a channel another bot also answers in, a message that does not name this bot is kept
-    // as context and not answered; otherwise both bots wake on every message.
-    const shared =
-      !groupRoute && !automated && this.config.discord.mentionOnlyWithBots
-        ? this.sharedWithBot(session.channel_id, message.author.bot)
-        : false;
-    // A voice note being transcribed must not be overtaken: later messages in this channel wait for it.
-    if (shared)
-      for (let prev = this.lanes.get(session.id); prev; prev = this.lanes.get(session.id))
-        await prev;
-    if (shared && !this.addressesMe(message)) {
-      const hasVoice = attachments.some(isVoice);
-      let named = false;
-      if (hasVoice && this.config.voice.enabled && !message.author.bot) {
-        // Its words are the message: hear it first, then check whether it names this bot.
-        if (this.store.get('SELECT 1 FROM history_records WHERE id=?', `inbound:${message.id}`))
-          return;
-        if (this.store.get('SELECT 1 FROM inbound WHERE id=?', message.id)) named = true;
-        else {
-          const lane = this.hearVoice(message, session, attachments).finally(() => {
-            if (this.lanes.get(session.id) === lane) this.lanes.delete(session.id);
-          });
-          this.lanes.set(session.id, lane);
-          attachments = await lane;
-          const heard = attachments.filter(isVoice).map((a) => a.transcript ?? '');
-          named = this.addressesMe(message, [message.content, ...heard].join('\n'));
-        }
-      }
-      if (!named) {
-        // Held text: what was typed, then what each voice note said (or that it could not be read).
-        const voiceLines = attachments
-          .filter(isVoice)
-          .map((a) =>
-            a.transcript !== undefined
-              ? `[voice note] ${a.transcript}`
-              : '[voice note, not transcribed]',
-          );
-        const text = [message.content, ...voiceLines].filter((l) => l.trim()).join('\n');
-        holdInput(this.store, session.id, {
-          id: message.id,
-          author: message.author.displayName,
-          text,
-          attachments,
-          at: message.createdTimestamp,
-        });
-        return;
-      }
-    }
-    const inserted = this.store.transaction(() => {
-      const held = shared ? heldInputsPreamble(this.store, session.id) : '';
-      const inserted = this.store.enqueue({
+    // Read lazily, in the order the shared code needs them: a command never reads its attachments.
+    return this.inbox.receive(
+      {
         id: message.id,
-        sessionId: session.id,
-        author: message.author.displayName,
-        content: groupRoute
-          ? `Group review thread ${message.channelId}; issue ${groupRoute.issue}.\n${message.content}`
-          : held + message.content,
-        attachments,
-        at: message.createdTimestamp,
-      });
-      if (inserted && held) clearHeldInputs(this.store, session.id);
-      if (inserted)
-        this.store.event(session.id, null, 'input_received', {
-          id: message.id,
-          sentAt: message.createdTimestamp,
-          transport: acknowledge ? 'gateway' : 'recovery',
-        });
-      // A bot's message may be read and left unanswered; see the quiet check in engine.ts.
-      if (inserted && message.author.bot)
-        this.store.exec(
-          'INSERT OR REPLACE INTO metadata(key,value) VALUES(?,?)',
-          `bot-input:${message.id}`,
-          '1',
-        );
-      if (inserted && !message.author.bot && !groupRoute)
-        recordUserDecision(
-          this.store,
-          session.id,
-          message.id,
-          message.author.displayName,
-          message.content,
-          message.createdTimestamp,
-        );
-      if (inserted && groupRoute)
-        this.store.exec(
-          'INSERT OR REPLACE INTO metadata(key,value) VALUES(?,?)',
-          `group-input:${message.id}`,
-          JSON.stringify(groupRoute),
-        );
-      // Keep an anchor for useful operational notices without sending intake boilerplate.
-      if (inserted && !groupRoute && (!message.author.bot || automated))
-        this.store.discordRequest(session.id, message.id, message.createdTimestamp);
-      return inserted;
-    });
-    if (inserted && acknowledge)
-      await message.react(this.engine.active.has(session.id) ? '📨' : '👀').catch(() => undefined);
+        conversationId: message.channelId,
+        get conversationName() {
+          return 'name' in message.channel ? String(message.channel.name) : undefined;
+        },
+        get parentId() {
+          return message.channel.isThread?.() ? message.channel.parentId : null;
+        },
+        authorId: message.author.id,
+        authorName: message.author.displayName,
+        fromBot: message.author.bot,
+        automated: !!automated,
+        content: message.content,
+        get attachments(): Attachment[] {
+          return [...message.attachments.values()].map((a) => ({
+            name: a.name,
+            url: a.url,
+            size: a.size,
+            contentType: a.contentType ?? undefined,
+          }));
+        },
+        createdAt: message.createdTimestamp,
+      },
+      {
+        addressesMe: (text) => this.addressesMe(message, text),
+        acknowledge: async (running) => {
+          await message.react(running ? '📨' : '👀');
+        },
+      },
+      acknowledge,
+    );
   }
   private async onCommand(i: ChatInputCommandInteraction): Promise<void> {
     if (
@@ -1130,7 +733,9 @@ export class Discord {
       groupReviewThread(this.store, i.channelId)?.channel ?? i.channelId,
     );
     await i.reply({
-      content: this.command(
+      content: runCommand(
+        this.config,
+        this.store,
         session.id,
         i.options.getString('action', true),
         (() => {
@@ -1259,51 +864,9 @@ export class Discord {
       `SELECT id,channel_id,created_at FROM sessions UNION SELECT s.id,r.thread_id,min(i.created_at) FROM group_review_routes r JOIN sessions s ON s.channel_id=r.channel_id JOIN group_issues i ON i.id=r.issue_id WHERE r.thread_id IS NOT NULL AND r.thread_id<>r.channel_id GROUP BY r.thread_id`,
     );
   }
-  /** Writes `{stage, startedAt, updatedAt, stages: {name: {startedAt, endedAt}}, ...}` so a stage
-   * that never ends is visible (endedAt missing while updatedAt grows old). */
-  private recoveryLog(key: string, extra: Record<string, unknown>) {
-    const startedAt = Date.now();
-    const stages: Record<string, { startedAt: number; endedAt?: number; count?: number }> = {};
-    const timedOut: string[] = [];
-    let stage = 'starting';
-    const write = () =>
-      this.store.exec(
-        'INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-        key,
-        JSON.stringify({
-          stage,
-          ...extra,
-          startedAt,
-          updatedAt: Date.now(),
-          stages,
-          timedOut: timedOut.slice(0, 50),
-          timedOutCount: timedOut.length,
-        }),
-      );
-    return {
-      begin(name: string, count: number) {
-        stage = name;
-        stages[name] = { startedAt: Date.now(), count };
-        Object.assign(extra, { conversations: count });
-        write();
-      },
-      end(name: string) {
-        stages[name]!.endedAt = Date.now();
-        write();
-      },
-      timeout(id: string, error: unknown) {
-        if (error instanceof RecoveryTimeout) timedOut.push(id);
-      },
-      finish(conversations: number) {
-        stage = 'completed';
-        Object.assign(extra, { conversations });
-        write();
-      },
-    };
-  }
   private async runMessagePass(generation: number): Promise<void> {
     const known = this.recoverySessions();
-    const log = this.recoveryLog('discord-recovery', { generation });
+    const log = recoveryLog(this.store, 'discord-recovery', { generation });
     log.begin('messages', known.length);
     await recoverTogether(known, async (session) => {
       // A newer pass (after a reconnect) covers the rest; do not queue behind it.
@@ -1317,7 +880,7 @@ export class Discord {
   }
   private async runDiscovery(): Promise<void> {
     const known = this.recoverySessions();
-    const log = this.recoveryLog('discovery-recovery', {});
+    const log = recoveryLog(this.store, 'discovery-recovery', {});
     log.begin('discovery', this.config.discord.channelIds.length);
     // Include configured channels and their discoverable active/recent archived threads,
     // even when a conversation has never received a live gateway event.

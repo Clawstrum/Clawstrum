@@ -1,3 +1,4 @@
+import { isSlackConversation } from './slack-ids.js';
 import {
   readInstructionSnapshot,
   REFRESH_PROTOCOL,
@@ -365,7 +366,7 @@ export function buildContext(
       undefined,
       `Workspace: ${session.workspace}\nConversation id: ${session.id}` +
         (sources.parentWorkspace
-          ? `\nThis is a Discord thread. Parent channel workspace: ${sources.parentWorkspace}. Its instructions and MEMORY are included in this request; use its files by absolute path. memory_update writes this thread's own MEMORY.`
+          ? `\nThis is a ${isSlackConversation(session.channel_id) ? 'Slack' : 'Discord'} thread. Parent channel workspace: ${sources.parentWorkspace}. Its instructions and MEMORY are included in this request; use its files by absolute path. memory_update writes this thread's own MEMORY.`
           : ''),
       12000,
     ),

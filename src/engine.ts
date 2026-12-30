@@ -36,7 +36,12 @@ import { ensureMemory } from './memory.js';
 import { archiveProviderRecord, archiveRecord, historyBytes } from './history.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Config } from './config.js';
+import {
+  mainChannelId as mainChannelIdOf,
+  noticeChannelId,
+  plainDashes,
+  type Config,
+} from './config.js';
 import type {
   Account,
   Attachment,
@@ -401,7 +406,7 @@ export class Engine {
   }
   /** Operator notices about account quota belong in one channel, not wherever the run happened. */
   private noticeSession(fallback: string): string {
-    const channel = this.config.discord.noticeChannelId;
+    const channel = noticeChannelId(this.config);
     if (!channel) return fallback;
     return this.store.ensureSession(channel).id;
   }
@@ -1744,7 +1749,7 @@ export class Engine {
               `${transition}${explanation}`,
               `handoff:${run.id}:${JSON.stringify([session.active_account, fromModel, account.id, account.model ?? null])}`,
               {
-                thread: !fallback && !this.config.discord.noticeChannelId,
+                thread: !fallback && !noticeChannelId(this.config),
                 sourceChannelId: session.channel_id,
               },
             );
@@ -1835,7 +1840,7 @@ export class Engine {
             account: account.id,
             model: account.model,
           });
-          const mainChannelId = this.config.discord.channelIds[0];
+          const mainChannelId = mainChannelIdOf(this.config);
           const rawResult = await abortAfter(
             this.adapters[account.provider].run({
               account,
@@ -1944,7 +1949,7 @@ export class Engine {
                   const reply = stripQuietMarker(
                     normalizeMessageText(
                       typeof text === 'string' ? text : '',
-                      this.config.discord.plainDashes,
+                      plainDashes(this.config),
                     ),
                   ).trim();
                   const skipped = !reply
@@ -2125,7 +2130,7 @@ export class Engine {
                       this.noticeSession(session.id),
                       `Usage warning: ${account.id}, ${bucket} is at ${Math.round(event.quota.utilization! * 100)}%${event.quota.resetsAt ? `; resets ${new Date(event.quota.resetsAt).toISOString()}` : '; reset time unavailable'}. Seen in ${session.id}. Clawstrum moves to the next configured model or account when ${account.id} refuses a request${switchesEarly ? ` or this limit reaches ${Math.round(this.config.runtime.proactiveThreshold * 100)}%` : ''}.`,
                       `quota-warning:${account.id}:${bucket}:${window}`,
-                      { thread: !this.config.discord.noticeChannelId },
+                      { thread: !noticeChannelId(this.config) },
                     );
                   }
                 }
@@ -2135,7 +2140,7 @@ export class Engine {
             this.config.runtime.abortGraceMs + 2500,
           );
           if (ctrl.signal.aborted) throw ctrl.signal.reason;
-          const result = normalizeMessageText(rawResult, this.config.discord.plainDashes);
+          const result = normalizeMessageText(rawResult, plainDashes(this.config));
           const sent = this.store.hasFinal(run.id);
           const taskRun = messages.every((m) => m.kind === 'task');
           const reply = stripQuietMarker(result).trim();

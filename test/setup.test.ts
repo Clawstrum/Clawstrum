@@ -65,7 +65,7 @@ function scripted(
 
 test('interactive setup writes config, token, and the agent name', async (t) => {
   const home = tempHome(t);
-  const run = scripted(['Ada', 'gpt', 'claude', APP, OWNER, GUILD, CHANNEL], [TOKEN]);
+  const run = scripted(['Ada', 'gpt', 'claude', '', APP, OWNER, GUILD, CHANNEL], [TOKEN]);
   await setup(home, ['--no-login'], run.io);
   const config = JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8'));
   assert.equal(config.name, 'Ada');
@@ -102,7 +102,7 @@ test('invite link carries the documented permission bits', () => {
 
 test('re-running setup skips completed steps and keeps config and token', async (t) => {
   const home = tempHome(t);
-  await setup(home, ['--no-login'], scripted(['Ada', 'codex', APP, OWNER, '', ''], [TOKEN]).io);
+  await setup(home, ['--no-login'], scripted(['Ada', 'codex', '', APP, OWNER, '', ''], [TOKEN]).io);
   const config = fs.readFileSync(path.join(home, 'config.json'), 'utf8');
   const env = fs.readFileSync(path.join(home, '.env'), 'utf8');
   const agents = fs.readFileSync(path.join(home, 'AGENTS.md'), 'utf8');
@@ -133,7 +133,7 @@ test('--yes without --owner fails naming the flag', async (t) => {
 
 test('a token with the wrong shape is asked for again', async (t) => {
   const home = tempHome(t);
-  const run = scripted(['', 'codex', APP, OWNER, '', ''], ['short', 'a.b.c', TOKEN]);
+  const run = scripted(['', 'codex', '', APP, OWNER, '', ''], ['short', 'a.b.c', TOKEN]);
   await setup(home, ['--no-login'], run.io);
   assert.equal(run.prompts.filter((p) => p === 'Bot token: ').length, 3);
   assert.equal(
@@ -283,7 +283,7 @@ test('a missing pdftotext is a warning, not a failure', async (t) => {
 
 test('an owner ID equal to the application ID is refused', async (t) => {
   const home = tempHome(t);
-  const run = scripted(['', 'codex', APP, APP, OWNER, '', ''], [TOKEN]);
+  const run = scripted(['', 'codex', '', APP, APP, OWNER, '', ''], [TOKEN]);
   await setup(home, ['--no-login'], run.io);
   assert.equal(run.printed.filter((l) => l.startsWith('That is the Application ID.')).length, 1);
   assert.deepEqual(raw(home).discord.ownerIds, [OWNER]);
@@ -302,7 +302,7 @@ test('--reconfigure changes name, provider and Discord IDs and keeps everything 
   await setup(
     home,
     ['--no-login'],
-    scripted(['Ada', 'codex', APP, OWNER, GUILD, CHANNEL], [TOKEN]).io,
+    scripted(['Ada', 'codex', '', APP, OWNER, GUILD, CHANNEL], [TOKEN]).io,
   );
   const before = raw(home);
   before.discord.plainDashes = false;
@@ -349,7 +349,7 @@ test('--reconfigure: Enter keeps the server and channel, and a rename reaches AG
   await setup(
     home,
     ['--no-login'],
-    scripted(['Bob', 'codex', APP, OWNER, GUILD, CHANNEL], [TOKEN]).io,
+    scripted(['Bob', 'codex', '', APP, OWNER, GUILD, CHANNEL], [TOKEN]).io,
   );
   const before = raw(home);
   const run = scripted(['Alice', '', '', '', '', '', '']);
@@ -375,7 +375,7 @@ test('--reconfigure: Enter keeps the server and channel, and a rename reaches AG
 test('answers of a first run that stops before the config exists are kept for the next run', async (t) => {
   const home = tempHome(t);
   await assert.rejects(
-    setup(home, ['--no-login'], scripted(['Ada', 'codex', APP], [TOKEN]).io),
+    setup(home, ['--no-login'], scripted(['Ada', 'codex', '', APP], [TOKEN]).io),
     /Unexpected prompt: Your Discord user ID/,
   );
   assert.equal(fs.existsSync(path.join(home, 'config.json')), false);
@@ -438,7 +438,7 @@ test('the network file system warning reads the type from the mount table', () =
 
 test('the application ID is saved and the invite link is printed again once a token exists', async (t) => {
   const home = tempHome(t);
-  await setup(home, ['--no-login'], scripted(['', 'codex', APP, OWNER, '', ''], [TOKEN]).io);
+  await setup(home, ['--no-login'], scripted(['', 'codex', '', APP, OWNER, '', ''], [TOKEN]).io);
   assert.equal(raw(home).discord.applicationId, APP);
   const again = scripted(['']);
   await setup(home, ['--no-login'], again.io);
@@ -916,7 +916,7 @@ test('a Claude token kept in .env (tokenEnv) counts as signed in for --status an
 
 test('gemini is a provider choice in the wizard, with --yes, in init and with --main-channel', async (t) => {
   const wizard = tempHome(t);
-  const run = scripted(['Ada', 'gemini', APP, OWNER, GUILD, CHANNEL], [TOKEN]);
+  const run = scripted(['Ada', 'gemini', '', APP, OWNER, GUILD, CHANNEL], [TOKEN]);
   await setup(wizard, ['--no-login'], run.io);
   assert.ok(run.prompts.some((p) => p.includes('gemini (Google subscription with Gemini)')));
   assert.equal(raw(wizard).accounts[0].provider, 'gemini');
@@ -1198,4 +1198,102 @@ test('the main channel guide points at --add-channel, not a restart', async (t) 
   const guide = text.slice(text.indexOf('## Main channel'), text.indexOf('## Clawstrum for this'));
   assert.ok(guide.includes('clawstrum setup --add-channel NAME'));
   assert.ok(!guide.includes('restart request'));
+});
+
+const SLACK_OWNER = 'U0OWNER01';
+const SLACK_CHANNEL = 'C0MAIN001';
+const BOT_TOKEN = 'xoxb-1111-2222-abcDEF';
+const APP_TOKEN = 'xapp-1-A0001-3333-abc';
+
+test('the wizard asks Discord or Slack; Slack takes two tokens and Slack IDs and writes a Slack-only config', async (t) => {
+  const home = tempHome(t);
+  const calls: string[] = [];
+  const run = scripted(
+    ['Ada', 'claude', 'slack', 'C0WRONG', SLACK_OWNER, SLACK_CHANNEL],
+    ['xoxp-user-token', BOT_TOKEN, APP_TOKEN],
+    [],
+    (async (url: string, options: any) => {
+      calls.push(`${url} ${options.headers.Authorization}`);
+      return new Response(JSON.stringify({ ok: true, user: 'ada', team: 'Lab' }));
+    }) as typeof fetch,
+  );
+  await setup(home, ['--no-login'], run.io);
+  assert.ok(run.prompts.includes('Where should your agent live? discord or slack [discord]: '));
+  const config = raw(home);
+  assert.deepEqual(config.platforms, ['slack']);
+  assert.equal(config.discord, undefined, 'a Slack-only config has no discord section');
+  assert.deepEqual(config.slack.ownerIds, [SLACK_OWNER]);
+  assert.deepEqual(config.slack.channelIds, [SLACK_CHANNEL]);
+  assert.equal(config.review.channelId, SLACK_CHANNEL, 'the main channel gets the nightly review');
+  const env = path.join(home, '.env');
+  assert.equal(readEnvToken(env, 'SLACK_BOT_TOKEN'), BOT_TOKEN);
+  assert.equal(readEnvToken(env, 'SLACK_APP_TOKEN'), APP_TOKEN);
+  assert.equal(readEnvToken(env), '', 'no Discord token is written');
+  // A user token and a channel ID in place of a member ID are both refused and asked again.
+  assert.ok(run.printed.some((l) => l.startsWith('That does not look like a Slack bot token')));
+  assert.ok(run.printed.some((l) => l.startsWith('That does not look like a Slack ID')));
+  assert.ok(run.printed.includes('ok   Slack bot token: signed in as @ada in Lab'));
+  assert.deepEqual(calls, [`https://slack.com/api/auth.test Bearer ${BOT_TOKEN}`]);
+  const loaded = readConfig(home);
+  assert.equal(loaded.slack!.botTokenEnv, 'SLACK_BOT_TOKEN');
+  // A rerun skips every finished step and asks only whether to keep the tokens.
+  const again = scripted(['']);
+  await setup(home, ['--no-login'], again.io);
+  assert.deepEqual(again.prompts, ['Keep the existing Slack tokens? [Y/n] ']);
+});
+
+test('Slack setup runs from flags alone and refuses Discord-shaped IDs', async (t) => {
+  const home = tempHome(t);
+  const dir = path.dirname(home);
+  fs.writeFileSync(path.join(dir, 'bot'), BOT_TOKEN + '\n');
+  fs.writeFileSync(path.join(dir, 'app'), APP_TOKEN + '\n');
+  const flags = (owner: string) => [
+    '--yes',
+    '--platform',
+    'slack',
+    '--provider',
+    'codex',
+    '--slack-bot-token-file',
+    path.join(dir, 'bot'),
+    '--slack-app-token-file',
+    path.join(dir, 'app'),
+    '--owner',
+    owner,
+    '--channel',
+    SLACK_CHANNEL,
+  ];
+  await assert.rejects(setup(home, flags(OWNER), scripted([]).io), /Slack member ID/);
+  const run = scripted([]);
+  await setup(home, flags(SLACK_OWNER), run.io);
+  assert.equal(run.prompts.length, 0);
+  assert.deepEqual(raw(home).slack.channelIds, [SLACK_CHANNEL]);
+  await assert.rejects(
+    setup(home, ['--yes', '--platform', 'discord'], scripted([]).io),
+    /already uses slack/,
+  );
+});
+
+test('init --platform slack writes a Slack-only config and a .env for the two tokens', async (t) => {
+  const home = tempHome(t);
+  await init(
+    home,
+    [
+      '--platform',
+      'slack',
+      '--owner',
+      SLACK_OWNER,
+      '--channel',
+      SLACK_CHANNEL,
+      '--provider',
+      'claude',
+    ],
+    { isInteractive: false, print: () => {} },
+  );
+  const config = readConfig(home);
+  assert.deepEqual(config.platforms, ['slack']);
+  assert.deepEqual(config.slack!.channelIds, [SLACK_CHANNEL]);
+  assert.match(
+    fs.readFileSync(path.join(home, '.env'), 'utf8'),
+    /SLACK_BOT_TOKEN=\nSLACK_APP_TOKEN=/,
+  );
 });

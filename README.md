@@ -22,7 +22,7 @@
   <img src="docs/images/workflow.png" width="600" alt="You, in Discord, and the environment (code, cluster, web) connect through Clawstrum, the outer harness, to the inner harness: Claude Code through the Claude Agent SDK, Codex through the Codex App Server, and Antigravity CLI (Gemini) through ACP. A green loop marks (self-)improvement and a blue loop working alone.">
 </p>
 
-Clawstrum runs Claude Code, Codex or Gemini as an agent you talk to in Discord, one channel per project. It drives them through their SDKs and the Agent Client Protocol (ACP). It runs on a machine you choose, such as a laptop, a server or a cluster login node, with full shell, file and network access. It messages you when a job ends, keeps each project's memory in plain files, and changes its own instructions and code when you tell it what went wrong.
+Clawstrum runs Claude Code, Codex or Gemini as an agent you talk to in Discord or Slack, one channel per project. It drives them through their SDKs and the Agent Client Protocol (ACP). It runs on a machine you choose, such as a laptop, a server or a cluster login node, with full shell, file and network access. It messages you when a job ends, keeps each project's memory in plain files, and changes its own instructions and code when you tell it what went wrong.
 
 ## Install
 
@@ -36,7 +36,7 @@ claude        # or: codex, or agy
 
 In Claude Code, type `/setup`. In Codex or Antigravity CLI, say "help me install Clawstrum". The agent asks where Clawstrum will run, installs it, takes you through creating a Discord bot, signs in to your subscription and starts the service. On a cluster it runs in tmux on the login node and sends heavy work to jobs.
 
-To install without an agent, see [setup](docs/setup.md).
+To install without an agent, see [setup](docs/setup.md). `clawstrum setup` asks whether the agent lives in Discord or Slack; for Slack, see [Slack app](docs/setup.md#slack-app).
 
 ## First conversation
 
