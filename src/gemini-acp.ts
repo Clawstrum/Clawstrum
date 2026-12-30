@@ -1048,7 +1048,7 @@ export const geminiAcpProvider = {
         : undefined;
       if (system?.tooBig)
         throw new ProviderFailure(
-          'budget',
+          'oversize',
           `The Gemini system prompt is ${system.bytes} bytes after leaving out every low-priority section; the limit is ${GEMINI_SYSTEM_PROMPT_LIMIT_BYTES}. The channel and shared instructions and MEMORY are never cut: make them shorter`,
         );
       // A new ACP session has no earlier conversation, even when the engine asked to resume one.

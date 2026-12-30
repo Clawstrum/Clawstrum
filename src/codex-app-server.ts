@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { StreamHistory } from './provider-history.js';
 import { codexBasePrompt, usesBasePrompt } from './base-prompt.js';
-import { ContextRefresh, REFRESH_PROTOCOL } from './instructions.js';
+import { ContextRefresh, REFRESH_PROTOCOL, hookContext } from './instructions.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { ProviderFailure, classifyError } from './accounts.js';
@@ -227,6 +227,29 @@ export class CodexConnection {
   }
 }
 
+/**
+ * The smallest model window Codex has reported here (`modelContextWindow` in token usage events:
+ * 258,400 and 475,000 tokens for the gpt-6.2 models, read 2026-12-30). Codex reports the real
+ * window only after the first model call, so the check before a thread starts uses this one.
+ */
+export const CODEX_DEFAULT_CONTEXT_WINDOW = 258_400;
+/** Instructions (and any copy re-sent as a context update) may use this share of the window. */
+export const CODEX_INSTRUCTION_SHARE = 0.6;
+/**
+ * Bytes per input token, measured 2026-12-30: the lefttosolve MEMORY (1,302,774 characters,
+ * mostly mathematics) was about 438,000 input tokens on gpt-6.2-sol, about 3.0 bytes per token.
+ */
+export const CODEX_BYTES_PER_TOKEN = 3;
+/** A turn stops after this many context compactions, even when work happened between them. */
+export const CODEX_MAX_COMPACTIONS_PER_TURN = 6;
+
+export function codexTokenEstimate(text: string): number {
+  return Math.ceil(Buffer.byteLength(text, 'utf8') / CODEX_BYTES_PER_TOKEN);
+}
+export function codexInstructionLimit(window = CODEX_DEFAULT_CONTEXT_WINDOW): number {
+  return Math.floor(window * CODEX_INSTRUCTION_SHARE);
+}
+
 function turnFailure(error: any): ProviderFailure {
   const info = error?.codexErrorInfo;
   const message = error?.message ?? 'Codex turn failed';
@@ -249,6 +272,17 @@ function turnFailure(error: any): ProviderFailure {
 export const codexAppServerProvider: Provider = {
   async run(r) {
     if (r.controller.signal.aborted) throw r.controller.signal.reason;
+    // On 2026-12-30 a lead whose MEMORY (1.3 MB) was larger than the whole window looped on
+    // Codex: each compaction re-sent the full context, about 463,000 input tokens every 8 to 20
+    // seconds, until the weekly limit was gone. A conversation that cannot fit leaves this route
+    // before any thread starts, and the engine moves it to another account.
+    let contextWindow = CODEX_DEFAULT_CONTEXT_WINDOW;
+    const baseTokens = codexTokenEstimate(r.instructions) + codexTokenEstimate(r.prompt);
+    if (baseTokens > codexInstructionLimit(contextWindow))
+      throw new ProviderFailure(
+        'oversize',
+        `The Codex instructions and prompt are about ${baseTokens} tokens (${Buffer.byteLength(r.instructions + r.prompt, 'utf8')} bytes); the limit is ${codexInstructionLimit(contextWindow)}, ${CODEX_INSTRUCTION_SHARE * 100}% of a ${contextWindow}-token window. This conversation skips Codex; shorten AGENTS.md or MEMORY to use it again`,
+      );
     let threadId = '';
     let turnId = '';
     let accepting = false;
@@ -262,6 +296,10 @@ export const codexAppServerProvider: Provider = {
     let forceContext = false;
     let reloadContext: (() => Promise<void>) | undefined;
     let toolItems = 0;
+    // Compactions in this turn, and whether a tool finished or input arrived since the last one.
+    let compactions = 0;
+    let progressSinceCompaction = true;
+    let compactionItems = false;
     const usage = new CodexUsage(!!r.sessionId);
     let latestUsage: UsageSnapshot | undefined;
     let finish!: (turn: any) => void;
@@ -334,6 +372,24 @@ export const codexAppServerProvider: Provider = {
             method === 'thread/compacted' ||
             (method === 'item/completed' && p.item?.type === 'contextCompaction')
           ) {
+            // Newer servers send the item; older ones only thread/compacted. Count each once.
+            if (method === 'item/completed') compactionItems = true;
+            if (method === 'item/completed' || !compactionItems) {
+              compactions++;
+              const stalled = !progressSinceCompaction;
+              progressSinceCompaction = false;
+              if (!ended && (stalled || compactions > CODEX_MAX_COMPACTIONS_PER_TURN)) {
+                stopTurn(
+                  new ProviderFailure(
+                    'oversize',
+                    stalled
+                      ? `Codex compacted its context twice with no tool call or new input in between (${compactions} compactions this turn); the turn was stopped so it cannot loop on compaction`
+                      : `Codex compacted its context ${compactions} times in one turn (limit ${CODEX_MAX_COMPACTIONS_PER_TURN}); the turn was stopped`,
+                  ),
+                );
+                return;
+              }
+            }
             forceContext = true;
             r.onEvent({ type: 'activity', detail: { type: 'contextCompaction', status: null } });
             r.onEvent({
@@ -375,6 +431,11 @@ export const codexAppServerProvider: Provider = {
               fail(turnFailure(p.error));
             }
           } else if (method === 'thread/tokenUsage/updated') {
+            if (
+              typeof p.tokenUsage?.modelContextWindow === 'number' &&
+              p.tokenUsage.modelContextWindow > 0
+            )
+              contextWindow = p.tokenUsage.modelContextWindow;
             latestUsage = usage.observe(p.tokenUsage);
             r.onEvent({ type: 'usage', detail: p.tokenUsage, usage: latestUsage });
           } else if (method === 'item/agentMessage/delta') {
@@ -417,6 +478,11 @@ export const codexAppServerProvider: Provider = {
                     }
                   : undefined,
               });
+              if (
+                method === 'item/completed' &&
+                ['commandExecution', 'mcpToolCall', 'fileChange', 'webSearch'].includes(item.type)
+              )
+                progressSinceCompaction = true;
               if (r.maxTurns && method === 'item/completed' && ++toolItems > r.maxTurns)
                 fail(
                   new ProviderFailure(
@@ -438,6 +504,19 @@ export const codexAppServerProvider: Provider = {
       throw error;
     }
     let interruption: Promise<unknown> | undefined;
+    function stopTurn(failure: ProviderFailure) {
+      accepting = false;
+      ended = true;
+      r.onEvent({
+        type: 'diagnostic',
+        detail: { event: 'codex_turn_stopped', error: failure.message },
+      });
+      if (threadId && turnId)
+        interruption = connection
+          .request('turn/interrupt', { threadId, turnId }, 1000)
+          .catch(() => {});
+      fail(failure);
+    }
     const abort = () => {
       accepting = false;
       connection.cancelPending(r.controller.signal.reason);
@@ -520,6 +599,23 @@ export const codexAppServerProvider: Provider = {
           const snapshot = refresh.read();
           if (!snapshot || (!forceContext && !refresh.changed(snapshot))) return;
           const force = forceContext;
+          // The update is a second copy of the instructions. Native developer instructions stay
+          // after compaction, so both copies must fit together; otherwise send a file reference,
+          // as the context builder does for MEMORY that does not fit.
+          let text = `CLAWSTRUM_CONTEXT_UPDATE\n${REFRESH_PROTOCOL}\nCurrent harness instructions and contextual MEMORY facts:\n${refresh.currentInstructions(snapshot)}`;
+          const room = codexInstructionLimit(contextWindow) - baseTokens;
+          const tokens = codexTokenEstimate(text);
+          if (tokens > room) {
+            text = hookContext(
+              text,
+              r.contextRefresh!.sources.workspace,
+              Math.max(0, room) * CODEX_BYTES_PER_TOKEN,
+            );
+            r.onEvent({
+              type: 'diagnostic',
+              detail: { event: 'codex_context_reference', tokens, room, window: contextWindow },
+            });
+          }
           await connection.request('thread/inject_items', {
             threadId,
             items: [
@@ -529,7 +625,7 @@ export const codexAppServerProvider: Provider = {
                 content: [
                   {
                     type: 'input_text',
-                    text: `CLAWSTRUM_CONTEXT_UPDATE\n${REFRESH_PROTOCOL}\nCurrent harness instructions and contextual MEMORY facts:\n${refresh.currentInstructions(snapshot)}`,
+                    text,
                   },
                 ],
               },
@@ -577,6 +673,7 @@ export const codexAppServerProvider: Provider = {
               input: [{ type: 'text', text }],
             });
             ok = result?.turnId === expectedTurnId && !r.controller.signal.aborted;
+            if (ok) progressSinceCompaction = true;
             uncertain = !ok;
           } catch (error) {
             uncertain = !(error instanceof RpcError && [-32600, -32602].includes(error.code));
