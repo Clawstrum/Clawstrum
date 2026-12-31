@@ -263,6 +263,9 @@ test('config: defaults, live reload of terminalChannelIds, and the dashboard lin
     commandTimeoutMs: 600000,
     maxOutputChars: 1900,
     shell: '/bin/bash',
+    liveIntervalMs: 3000,
+    liveColumns: 80,
+    liveRows: 22,
   });
   const reload = channelReloader(home, config, 0);
   write([TERMINAL], 2);

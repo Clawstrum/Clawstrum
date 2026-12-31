@@ -10,6 +10,9 @@
  * `cd` and `export` stay in the shell, a syntax error cannot swallow the next line, and the
  * command reads /dev/null rather than the shell's own input. A unique marker line printed after
  * the group carries `$?` and tells us the command finished.
+ *
+ * Interactive and full-screen programs run with `!live <command>` instead, in tmux, with a Discord
+ * message that shows the screen: see src/terminal-live.ts.
  */
 import {
   execFile,
@@ -549,6 +552,16 @@ export class TerminalManager {
       this.lanes.set(channelId, lane);
     }
     return lane;
+  }
+
+  /** Directory of the channel's shell, or where a new shell would start. Used by `!live`. */
+  cwd(channelId: string): string {
+    const lane = this.lanes.get(channelId);
+    if (lane?.shell.alive) {
+      const dir = lane.shell.cwd();
+      if (dir !== 'unknown') return dir;
+    }
+    return this.settings().cwd || os.homedir();
   }
 
   shellPid(channelId: string): number | undefined {
