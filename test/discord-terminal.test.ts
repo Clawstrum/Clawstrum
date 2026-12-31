@@ -17,7 +17,7 @@ import {
 import { collectDashboardData, renderDashboardPosts } from '../src/dashboard.js';
 import { fixture, ok } from './helpers.js';
 
-const TERMINAL = '1587886631132864522';
+const TERMINAL = '456789012345678901';
 const OWNER = '123456';
 
 function setup(t: any, settings: Record<string, unknown> = {}) {
@@ -32,7 +32,7 @@ function setup(t: any, settings: Record<string, unknown> = {}) {
     new Engine(f.config, f.store, { claude: ok, codex: ok }),
   );
   t.after(() => discord.terminal.closeAll());
-  (discord.client as any).user = { id: '999999', username: 'Kemp' };
+  (discord.client as any).user = { id: '999999', username: 'Clawstrum' };
   const sent: any[] = [];
   const channel: any = {
     id: TERMINAL,
@@ -285,7 +285,7 @@ test('config: defaults, live reload of terminalChannelIds, and the dashboard lin
 test('a thread under a terminal channel has its own shell, kept until the channel is unlisted', async (t) => {
   const { f, discord, send, sent, cwd, message } = setup(t);
   const thread: any = {
-    id: '1587886631132869999',
+    id: '456789012345679999',
     name: 'thread',
     parentId: TERMINAL,
     isTextBased: () => true,
@@ -348,16 +348,12 @@ test('terminalShellEnv drops secret names and keeps the rest (fake values only)'
   assert.equal(fake.GITHUB_TOKEN, 'x', 'the input is not changed');
 });
 
-test('daemonSecretNames lists config ...Env names and names from .env and environment.json', (t) => {
+test('daemonSecretNames lists config ...Env names and names from .env', (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'clawstrum-envnames-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   fs.writeFileSync(
     path.join(home, '.env'),
     '# comment\nexport FAKE_DOTENV_A=1\nFAKE_DOTENV_B = 2\n',
-  );
-  fs.writeFileSync(
-    path.join(home, 'environment.json'),
-    JSON.stringify({ FAKE_JSON_A: '1', FAKE_JSON_B: '2' }),
   );
   const config = {
     discord: { tokenEnv: 'FAKE_BOT_VAR', ownerIds: ['1'] },
@@ -369,8 +365,6 @@ test('daemonSecretNames lists config ...Env names and names from .env and enviro
     'FAKE_BOT_VAR',
     'FAKE_DOTENV_A',
     'FAKE_DOTENV_B',
-    'FAKE_JSON_A',
-    'FAKE_JSON_B',
     'FAKE_SPRINGER_VAR',
   ]);
   assert.deepEqual(daemonSecretNames(config, path.join(home, 'missing')).sort(), [
@@ -399,10 +393,7 @@ test('a terminal shell cannot see secrets from the daemon environment', async (t
   process.env.FAKE_PLAIN_VAR = 'visible';
   const { f, send, sent } = setup(t);
   f.config.discord.tokenEnv = 'FAKE_BOT_VAR_FOR_TEST';
-  fs.writeFileSync(
-    path.join(f.store.home, 'environment.json'),
-    JSON.stringify({ FAKE_ENVFILE_VAR: 'fake-value-not-a-secret' }),
-  );
+  fs.writeFileSync(path.join(f.store.home, '.env'), 'FAKE_ENVFILE_VAR=fake-value-not-a-secret\n');
   await send(
     'echo ${FAKE_SECRET_TOKEN:-unset} ${FAKE_BOT_VAR_FOR_TEST:-unset} ${FAKE_ENVFILE_VAR:-unset} ${FAKE_PLAIN_VAR:-unset}',
   );
@@ -410,4 +401,24 @@ test('a terminal shell cannot see secrets from the daemon environment', async (t
   assert.match(sent[0].content, /```\nunset unset unset visible\n```/);
   await send('test -n "$PATH" && echo has-path');
   assert.match(sent[1].content, /has-path/);
+});
+
+test('the bundled terminal-channel skill loads and the default AGENTS.md points to it', async () => {
+  const { readSkills } = await import('../src/context.js');
+  const root = path.resolve(import.meta.dirname, '..');
+  const skills = readSkills([path.join(root, 'templates/skills')]);
+  assert.ok(
+    skills.find((s) => s.name === 'terminal-channel'),
+    'terminal-channel is bundled',
+  );
+  const text = fs.readFileSync(
+    path.join(root, 'templates/skills/terminal-channel/SKILL.md'),
+    'utf8',
+  );
+  for (const fact of ['`discord.terminalChannelIds`', '`!reset`', '`^C`', '`!status`', '600000'])
+    assert.ok(text.includes(fact), fact);
+  assert.match(text, /never reaches you or any model/);
+  const agents = fs.readFileSync(path.join(root, 'templates/AGENTS.md'), 'utf8');
+  assert.match(agents, /`terminal-channel` skill/);
+  assert.match(agents, /never to `discord\.channelIds`/);
 });

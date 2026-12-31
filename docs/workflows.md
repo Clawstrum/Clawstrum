@@ -109,5 +109,6 @@ Comments are ignored. The check matches text and doesn't run Python. The same ch
 | `onboarding`         | The first conversation after setup                                                                                                    |
 | `customize`          | Later changes to instructions, skills, tools and code                                                                                 |
 | `model-router`       | Which account and model a conversation uses, and how to switch without a restart                                                      |
+| `terminal-channel`   | What a Discord terminal channel is and how to register one in `discord.terminalChannelIds`                                            |
 
 A subagent role lists the skills its subagents get under `research.workers.roles.<role>.skills`. The lead gets every installed skill. By default `analyst` gets `theory`, `coder` gets `iterate`, `thinker` gets `brainstorm`, and the other roles get none. A role may name a skill that isn't installed. The subagent still runs, and its `research_worker_route` event lists the name under `skillsMissing`.

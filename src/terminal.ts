@@ -1,8 +1,7 @@
 /**
  * Discord terminal channels: a message in a channel listed in discord.terminalChannelIds runs as a
  * shell command and the reply is its output. Nothing here talks to a model, the inbound queue or
- * the history records. Douz asked for this on 2026-12-30 (inbound:1587882790215753900) and chose
- * one persistent shell per channel plus a way to start a fresh one (inbound:1587885606464389262).
+ * the history records. Each channel keeps one persistent shell, and `!reset` starts a fresh one.
  *
  * Each channel gets one bash process with plain pipes (no pty). `set -m` makes bash put every
  * external command in its own process group, so `^C` can signal that group without killing the
@@ -106,16 +105,6 @@ function fileEnvNames(filename: string): string[] {
   } catch {
     return [];
   }
-  if (filename.endsWith('.json')) {
-    try {
-      const parsed: unknown = JSON.parse(text);
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-        ? Object.keys(parsed)
-        : [];
-    } catch {
-      return [];
-    }
-  }
   const names: string[] = [];
   for (const line of text.split(/\r?\n/)) {
     const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(line);
@@ -127,14 +116,11 @@ function fileEnvNames(filename: string): string[] {
 /**
  * Names of variables the daemon was given for its own use: every `...Env` setting in the config
  * (discord.tokenEnv, each account's tokenEnv, the research and decisions key settings), and every
- * name in the state directory's `.env` (read by loadEnv at start) and `environment.json` (read by
- * the Kemp launcher, ops/kemp/exec.py, before it starts the daemon).
+ * name in the state directory's `.env` (read by loadEnv at start).
  */
 export function daemonSecretNames(config: unknown, home?: string): string[] {
   const names = configEnvNames(config);
-  if (home)
-    for (const file of ['.env', 'environment.json'])
-      names.push(...fileEnvNames(path.join(home, file)));
+  if (home) names.push(...fileEnvNames(path.join(home, '.env')));
   return [...new Set(names)];
 }
 
