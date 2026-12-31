@@ -57,6 +57,11 @@ const schema = z
             shell: z.string().min(1).default('/bin/bash'),
             // Unset means the daemon user's home directory.
             cwd: z.string().min(1).optional(),
+            // `!live <command>` (src/terminal-live.ts): how often the screen is read and the
+            // message edited, and the tmux screen size. 80 x 22 fits one Discord message.
+            liveIntervalMs: z.number().int().min(1000).max(60000).default(3000),
+            liveColumns: z.number().int().min(20).max(250).default(80),
+            liveRows: z.number().int().min(5).max(100).default(22),
           })
           .strict()
           .prefault({}),

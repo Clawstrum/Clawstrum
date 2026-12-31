@@ -1,14 +1,14 @@
 ---
 name: terminal-channel
 description: Discord terminal channels. A channel listed in discord.terminalChannelIds runs each owner message as a shell command and replies with the output; no agent or model sees it. How to register, remove or explain one.
-triggers: terminal channel, register a terminal, make this channel a terminal, use a channel as a shell, run commands from Discord, terminalChannelIds, no agent reply in a channel, !reset, ^C
+triggers: terminal channel, register a terminal, make this channel a terminal, use a channel as a shell, run commands from Discord, terminalChannelIds, no agent reply in a channel, !reset, ^C, !live, live screen, run claude code or vim from Discord
 not_for: Running a command yourself for the user (use your own shell), or adding a normal project channel (that is discord.channelIds, `clawstrum setup --add-channel`).
 examples: register this channel as a terminal | make #shell a terminal channel | why does the bot not answer in #terminal | stop using #shell as a terminal
 ---
 
 # Discord terminal channels
 
-Code: `src/terminal.ts`, `onTerminalMessage` in `src/discord.ts`, and `discord.terminalChannelIds` and `discord.terminal` in `src/config.ts`. Full description: the Terminal channels section of `docs/setup.md`.
+Code: `src/terminal.ts`, `src/terminal-live.ts` (`!live`), `onTerminalMessage` in `src/discord.ts`, and `discord.terminalChannelIds` and `discord.terminal` in `src/config.ts`. Full description: the Terminal channels section of `docs/setup.md`.
 
 ## What it is
 
@@ -23,6 +23,18 @@ A message in a terminal channel never reaches you or any model. Clawstrum runs i
 - Time limit per command: `discord.terminal.commandTimeoutMs`, default 600000 (10 minutes). After it the command gets SIGINT, then SIGKILL, and if it still runs the shell is replaced by a fresh one.
 - Start directory: `discord.terminal.cwd`, default the daemon user's home. Shell: `discord.terminal.shell`, default `/bin/bash`.
 - Messages sent while Clawstrum was offline are not run when it comes back.
+
+### Live screen (`!live`)
+
+For interactive and full-screen programs (Claude Code, `vim`, `top`, a Python prompt).
+
+- `!live <command>` starts the command in tmux, in the shell's current directory, with the same environment as the shell (no daemon keys). The screen is `discord.terminal.liveColumns` by `liveRows` characters, default 80 by 22, which fits one Discord message.
+- Clawstrum posts one message with the screen as plain text in a code block, and edits it every `discord.terminal.liveIntervalMs` (default 3000 ms) when the screen changed. It waits longer when Discord rate-limits the edits.
+- While the screen is attached, every message is typed into the program, then Enter. Key messages: `!enter`, `!up`, `!down`, `!left`, `!right`, `!tab`, `!esc`, `!bs` (backspace), `^C`, `^D`. `!type <text>` types without Enter.
+- After typed input, the screen moves to a new message at the bottom and the old message is deleted.
+- `!detach`: stop showing the screen; the program keeps running and messages run as normal commands again. `!attach`: show it again. `!kill`: end the program. `!reset` also ends it.
+- When the program exits, its last screen is posted with the exit code, and messages run as normal commands again.
+- `!status` also shows the live session, and the command to open it from a shell on the host: `tmux -L clawstrum-term-<channel id> attach -t live`.
 
 ## Register a terminal channel
 
@@ -42,8 +54,11 @@ To stop a channel being a terminal, remove its ID the same way. The daemon close
 ## Limits to tell the person
 
 - It runs on the daemon's host. On a shared machine such as a cluster login node, no long or multi-core work there; submit it to the scheduler.
-- No terminal emulator: full-screen programs (`vim`, `top`, `less`) and commands that wait for typed input do not work. Commands read from `/dev/null`.
+- Normal commands have no terminal emulator: full-screen programs and commands that wait for typed input need `!live`. Normal commands read from `/dev/null`.
+- A live screen is plain text: no colours, no cursor mark, no mouse. It updates every few seconds, not on each key. If a screen does not fit in 2000 characters, rows are dropped from the top and the footer says how many. Opening the tmux session from a bigger terminal on the host resizes the screen.
+- A live session survives a daemon restart when the daemon runs as a systemd user service: tmux starts in its own scope (`systemd-run --user --scope`), outside the service. After the restart, `!attach` shows it again and `!kill` ends it. Without systemd (macOS, a daemon started from a shell) tmux starts directly and may end with the daemon. The normal shell still dies on every restart.
+- `!live` needs `tmux` on the daemon's `PATH`.
 - Output from a background job (`cmd &`) after its command has returned is not shown.
 - Discord stores everything typed and shown. Do not print secret files or keys there.
 - A daemon restart kills every shell and any running command.
-- The shell starts without the daemon's tokens and keys: the bot token, every `...Env` variable named in the config, every name in the state directory's `.env`, provider and GitHub keys, and any name containing TOKEN, SECRET, PASSWORD, API_KEY or PRIVATE_KEY are removed. It does not read `.bashrc`. `source ~/.bashrc` brings the person's own settings and keys back; that is their choice.
+- The shell (and a live program) starts without the daemon's tokens and keys: the bot token, every `...Env` variable named in the config, every name in the state directory's `.env`, provider and GitHub keys, and any name containing TOKEN, SECRET, PASSWORD, API_KEY or PRIVATE_KEY are removed. It does not read `.bashrc`. `source ~/.bashrc` brings the person's own settings and keys back; that is their choice.

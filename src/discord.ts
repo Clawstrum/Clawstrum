@@ -44,6 +44,13 @@ import {
   terminalShellEnv,
   type TerminalReply,
 } from './terminal.js';
+import {
+  LIVE_KEYS,
+  LiveTerminals,
+  liveCommand,
+  liveInput,
+  NO_LIVE_SESSION,
+} from './terminal-live.js';
 
 // Shared chat code that tests and older callers import from this module.
 export {
@@ -509,6 +516,8 @@ export interface DiscordOptions {
   recoveryCallTimeoutMs?: number;
   /** With another chat platform running, the conversations whose outbox Discord delivers. */
   owns?: (channelId: string) => boolean;
+  /** Prefix of the tmux socket names of `!live` sessions; only tests change it. */
+  terminalSocketPrefix?: string;
 }
 export class Discord implements ChatPlatform {
   readonly platform = 'discord';
@@ -549,6 +558,8 @@ export class Discord implements ChatPlatform {
     () => this.config.discord.terminal,
     () => terminalShellEnv(process.env, daemonSecretNames(this.config, this.store.home)),
   );
+  /** `!live` screens in terminal channels; see src/terminal-live.ts. */
+  readonly live: LiveTerminals<Message['channel'], Message>;
   constructor(
     readonly config: Config,
     readonly store: Store,
@@ -564,6 +575,26 @@ export class Discord implements ChatPlatform {
         mentionOnlyWithBots: config.discord.mentionOnlyWithBots,
       }),
       (error) => this.report(error),
+    );
+    this.live = new LiveTerminals<Message['channel'], Message>(
+      () => this.config.discord.terminal,
+      () => terminalShellEnv(process.env, daemonSecretNames(this.config, this.store.home)),
+      {
+        post: async (channel, content) => {
+          if (this.closing || !('send' in channel)) throw new Error('channel unavailable');
+          return channel.send({ content, allowedMentions: { parse: [] } });
+        },
+        edit: async (message, content) => {
+          if (this.closing) return;
+          await message.edit({ content, allowedMentions: { parse: [] } });
+        },
+        remove: async (message) => {
+          if (this.closing) return;
+          await message.delete();
+        },
+        report: (error) => this.report(error),
+      },
+      options.terminalSocketPrefix,
     );
     const test = options.testWebhook;
     if (
@@ -779,33 +810,79 @@ export class Discord implements ChatPlatform {
     const parent = 'parentId' in message.channel ? message.channel.parentId : null;
     const scope = parent && discord.terminalChannelIds.includes(parent) ? parent : channelId;
     const control = terminalControl(text);
-    let reply: TerminalReply;
-    if (control === 'interrupt') reply = { content: await this.terminal.interrupt(channelId) };
-    else if (control === 'reset') reply = { content: await this.terminal.reset(channelId, scope) };
-    else if (control === 'status') reply = { content: this.terminal.status(channelId) };
-    else {
+    const screen = liveCommand(text);
+    // A short text reply (controls), or the full reply of a shell command.
+    let content: string | undefined;
+    let reply: TerminalReply | undefined;
+    if (control === 'reset') {
+      // !reset also ends a live session, attached or not.
+      const killed = await this.live.kill(channelId);
+      const fresh = await this.terminal.reset(channelId, scope);
+      content = killed === NO_LIVE_SESSION ? fresh : `${killed} ${fresh}`;
+    } else if (control === 'status') {
+      const shown = await this.live.status(channelId);
+      content = this.terminal.status(channelId) + (shown ? '\n' + shown : '');
+    } else if (screen?.kind === 'live') {
+      const command = unwrapCommand(screen.command);
+      content = await this.live.start(
+        channelId,
+        message.channel,
+        command,
+        this.terminal.cwd(channelId),
+        scope,
+      );
+      this.logTerminal('terminal_live_start', message, command);
+    } else if (screen?.kind === 'attach') {
+      content = await this.live.attach(channelId, message.channel, scope);
+    } else if (this.live.attached(channelId)) {
+      // While a live screen is attached, every other message is typed into the program.
+      content = await this.live.input(channelId, liveInput(text));
+    } else if (screen?.kind === 'kill') {
+      content = await this.live.kill(channelId);
+    } else if (screen?.kind === 'detach') {
+      content = 'No live session is attached.';
+    } else if (control === 'interrupt') {
+      content = await this.terminal.interrupt(channelId);
+    } else if (
+      Object.prototype.hasOwnProperty.call(LIVE_KEYS, text.trim()) ||
+      /^!type(?:\s|$)/.test(text.trim())
+    ) {
+      content = 'No live session is attached. Start one with !live <command>, or !attach.';
+    } else {
       const command = unwrapCommand(text);
       const typing = setInterval(() => void this.terminalTyping(message), 8000);
       void this.terminalTyping(message);
+      let result: TerminalReply;
       try {
-        reply = await this.terminal.run(channelId, command, `output-${message.id}.txt`, scope);
+        result = await this.terminal.run(channelId, command, `output-${message.id}.txt`, scope);
       } finally {
         clearInterval(typing);
       }
-      console.log(
-        JSON.stringify({
-          level: 'info',
-          event: 'terminal_command',
-          at: new Date().toISOString(),
-          channel: channelId,
-          author: message.author.id,
-          command: command.length > 200 ? command.slice(0, 200) + '...' : command,
-          exitCode: reply.exitCode ?? null,
-          durationMs: reply.durationMs ?? null,
-        }),
-      );
+      this.logTerminal('terminal_command', message, command, result);
+      reply = result;
     }
-    await this.sendTerminalReply(message, reply);
+    if (!reply && content) reply = { content };
+    if (reply) await this.sendTerminalReply(message, reply);
+  }
+  private logTerminal(
+    event: string,
+    message: Message,
+    command: string,
+    reply?: TerminalReply,
+  ): void {
+    console.log(
+      JSON.stringify({
+        level: 'info',
+        event,
+        at: new Date().toISOString(),
+        channel: message.channelId,
+        author: message.author.id,
+        command: command.length > 200 ? command.slice(0, 200) + '...' : command,
+        ...(reply
+          ? { exitCode: reply.exitCode ?? null, durationMs: reply.durationMs ?? null }
+          : {}),
+      }),
+    );
   }
   private async terminalTyping(message: Message): Promise<void> {
     try {
@@ -1188,6 +1265,7 @@ export class Discord implements ChatPlatform {
       void this.recoverDiscovery().catch((e) => this.report(e));
     await this.delivery.tick();
     this.terminal.prune(this.config.discord.terminalChannelIds);
+    this.live.prune(this.config.discord.terminalChannelIds);
     if (this.typingBusy || Date.now() - this.lastTyping < 8000) return;
     this.typingBusy = true;
     this.lastTyping = Date.now();
@@ -1211,6 +1289,8 @@ export class Discord implements ChatPlatform {
     this.closePromise = Promise.allSettled([
       // Kills every terminal shell; a running command is stopped and its reply is not sent.
       this.terminal.closeAll(),
+      // Stops screen updates; tmux sessions are left to the service manager (see terminal-live.ts).
+      this.live.closeAll(),
       Promise.resolve().then(() => this.client.destroy()),
       ...this.pending,
       ...this.recoveryPasses,
