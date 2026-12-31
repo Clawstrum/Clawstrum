@@ -190,7 +190,8 @@ test('stderr is merged, a failing exit code is shown, and a syntax error does no
   assert.match(sent[0].content, /out\nerr/);
   assert.match(sent[0].content, /exit 3/);
   await send("echo 'unclosed");
-  assert.match(sent[1].content, /syntax error/);
+  // bash 4 prints "syntax error: unexpected end of file"; bash 5.2 only "unexpected EOF".
+  assert.match(sent[1].content, /unexpected EOF|syntax error/);
   assert.match(sent[1].content, /exit [12]/);
   await send('```bash\necho fenced\n```');
   assert.match(sent[2].content, /```\nfenced\n```/);

@@ -3,14 +3,20 @@
  * shell command and the reply is its output. Nothing here talks to a model, the inbound queue or
  * the history records. Each channel keeps one persistent shell, and `!reset` starts a fresh one.
  *
- * Each channel gets one bash process with plain pipes (no pty). `set -m` makes bash put every
- * external command in its own process group, so `^C` can signal that group without killing the
- * shell. A command is sent as an ANSI-C quoted string and run with eval inside a brace group, so
+ * Each channel gets one bash process with plain pipes (no pty) and no job control. `^C` signals
+ * the shell's child processes one by one, never the shell itself, so the shell lives on. (With
+ * `set -m`, bash 5.2 exits when a foreground job dies of SIGINT, and the shell's state is lost.)
+ * A command is sent as an ANSI-C quoted string and run with eval inside a brace group, so
  * `cd` and `export` stay in the shell, a syntax error cannot swallow the next line, and the
  * command reads /dev/null rather than the shell's own input. A unique marker line printed after
  * the group carries `$?` and tells us the command finished.
  */
-import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import {
+  execFile,
+  execFileSync,
+  spawn,
+  type ChildProcessWithoutNullStreams,
+} from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -201,11 +207,17 @@ function processTable(): Promise<Array<{ pid: number; ppid: number; pgid: number
   });
 }
 
-/** Process groups of every descendant of `root`, other than root's own group. */
-async function childGroups(root: number): Promise<number[]> {
+/**
+ * Every descendant of `root`: process groups other than root's own (`groups`, signalled as a
+ * group), and single processes still in root's group (`pids`). Signalling root's group would hit
+ * the shell itself, so those are signalled one by one.
+ */
+type Targets = { groups: number[]; pids: number[] };
+async function childTargets(root: number): Promise<Targets> {
   const table = await processTable();
   const seen = new Set<number>([root]);
   const groups = new Set<number>();
+  const pids: number[] = [];
   let grew = true;
   while (grew) {
     grew = false;
@@ -213,16 +225,17 @@ async function childGroups(root: number): Promise<number[]> {
       if (seen.has(p.ppid) && !seen.has(p.pid)) {
         seen.add(p.pid);
         if (p.pgid !== root) groups.add(p.pgid);
+        else pids.push(p.pid);
         grew = true;
       }
   }
-  return [...groups];
+  return { groups: [...groups], pids };
 }
 
-function signalGroups(groups: number[], signal: NodeJS.Signals): void {
-  for (const g of groups)
+function signalTargets(targets: Targets, signal: NodeJS.Signals): void {
+  for (const target of [...targets.groups.map((g) => -g), ...targets.pids])
     try {
-      process.kill(-g, signal);
+      process.kill(target, signal);
     } catch {
       // Already gone.
     }
@@ -256,7 +269,6 @@ export class TerminalShell {
     this.child.on('exit', (code, signal) =>
       this.onExit(signal ? `killed by ${signal}` : `exited with code ${code}`),
     );
-    this.child.stdin.write('set -m\n');
   }
 
   get pid(): number | undefined {
@@ -269,13 +281,26 @@ export class TerminalShell {
     return this.running;
   }
 
-  /** Working directory of the shell process, read from /proc where available. */
+  /** Working directory of the shell process: /proc on Linux, lsof elsewhere (macOS). */
   cwd(): string {
+    const pid = this.child.pid;
     try {
-      return fs.readlinkSync(`/proc/${this.child.pid}/cwd`);
+      return fs.readlinkSync(`/proc/${pid}/cwd`);
     } catch {
-      return 'unknown';
+      // No /proc.
     }
+    try {
+      const out = execFileSync('lsof', ['-a', '-p', String(pid), '-d', 'cwd', '-Fn'], {
+        encoding: 'utf8',
+        timeout: 2000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      const line = out.split('\n').find((l) => l.startsWith('n'));
+      if (line) return line.slice(1);
+    } catch {
+      // No lsof, or the shell is gone.
+    }
+    return 'unknown';
   }
 
   run(command: string): Promise<CommandResult> {
@@ -322,8 +347,8 @@ export class TerminalShell {
     const running = this.running;
     const pid = this.child.pid;
     if (!running || !pid) return;
-    const groups = await childGroups(pid);
-    if (groups.length) signalGroups(groups, 'SIGINT');
+    const targets = await childTargets(pid);
+    if (targets.groups.length || targets.pids.length) signalTargets(targets, 'SIGINT');
     else
       try {
         // Nothing outside bash is running: the command is a bash builtin or loop.
@@ -334,7 +359,7 @@ export class TerminalShell {
     running.timers.push(
       setTimeout(() => {
         if (this.running !== running) return;
-        void childGroups(pid).then((left) => signalGroups(left, 'SIGKILL'));
+        void childTargets(pid).then((left) => signalTargets(left, 'SIGKILL'));
         running.timers.push(
           setTimeout(() => {
             if (this.running === running) this.kill();
@@ -399,16 +424,16 @@ export class TerminalShell {
   kill(): void {
     const pid = this.child.pid;
     if (!pid || this.exited) return;
-    void childGroups(pid).then((groups) => signalGroups(groups, 'SIGKILL'));
-    signalGroups([pid], 'SIGKILL');
+    void childTargets(pid).then((left) => signalTargets(left, 'SIGKILL'));
+    signalTargets({ groups: [pid], pids: [] }, 'SIGKILL');
   }
 
   /** Kill synchronously enough for daemon shutdown: SIGKILL the shell group and known children. */
   async close(): Promise<void> {
     const pid = this.child.pid;
     if (!pid || this.exited) return;
-    const groups = await childGroups(pid);
-    signalGroups([...groups, pid], 'SIGKILL');
+    const targets = await childTargets(pid);
+    signalTargets({ groups: [...targets.groups, pid], pids: targets.pids }, 'SIGKILL');
     if (!this.exited)
       await new Promise<void>((resolve) => {
         const t = setTimeout(resolve, 2000);
