@@ -54,6 +54,8 @@ An `npm pack` archive has the build but no `src/`. The rest of this page works w
 
 After editing `src/`, run `clawstrum apply`. It type-checks, builds and tests a temporary copy, so a failure changes nothing. On success it stages the build and requests a drained restart, and an agent running it ends its turn instead of waiting. If the new build fails to start three times, Clawstrum goes back to the previous one and `clawstrum doctor` reports it. `clawstrum rollback` does the same by hand, or drops a staged build that isn't live yet. `--no-test` skips the tests. Keep local changes on a branch and merge or rebase when you pull.
 
+A change that adds or changes something a user can turn on or use (a config key, a `clawstrum` command, a `!clawstrum` command or a tool) also adds or fixes its line in [templates/FEATURES.md](../templates/FEATURES.md). Every agent prompt carries that list, and `test/features-index.test.ts` fails when a new name has no line.
+
 ## Worker sandbox
 
 Off by default. With `sandbox.workers` on, a Claude subagent's shell commands run inside bubblewrap (`scripts/worker-sandbox.sh`), which must be installed. Each call takes about 0.5 s longer. The lead is never sandboxed.

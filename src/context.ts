@@ -25,6 +25,7 @@ import type { ResearchConfig } from './research/config.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { writePrivate } from './files.js';
 import { codexExecutionSettings } from './provider-settings.js';
 import { harnessSetup } from './orchestration.js';
@@ -225,6 +226,33 @@ export function skillCatalog(skills: SkillEntry[], catalogFile: string): string 
       : `Descriptions are in ${catalogFile}; none have been discarded.`)
   );
 }
+/** The shipped feature index: one line per user-facing feature (templates/FEATURES.md). */
+export const FEATURES_FILE = fileURLToPath(new URL('../templates/FEATURES.md', import.meta.url));
+/** This Clawstrum's own folder (a checkout, or the installed package), named so an agent can find
+ * the code it is allowed to change. */
+export const CLAWSTRUM_ROOT = path.dirname(
+  fileURLToPath(new URL('../package.json', import.meta.url)),
+);
+
+/** Name and "Use:" part of every `- Name: what. Use: how. Detail: where.` line, backticks removed. */
+export function featureLines(text: string): string[] {
+  const lines: string[] = [];
+  for (const line of text.split('\n')) {
+    const match = /^- ([^:]+): .*?\bUse: (.*?)(?:\s+Detail: .*)?$/.exec(line);
+    if (match) lines.push(`${match[1]}: ${match[2]!.replace(/\.$/, '').replace(/`/g, '')}`);
+  }
+  return lines;
+}
+
+/** The compact feature index every lead and subagent prompt carries; empty if the file is missing. */
+export function featureIndex(file = FEATURES_FILE, root = CLAWSTRUM_ROOT): string {
+  const lines = featureLines(readOptional(file));
+  if (!lines.length) return '';
+  return (
+    `Clawstrum features (name: how to use). Before answering about Clawstrum itself, read the full index ${file} and the doc or skill its line names. Clawstrum source: ${root}\n` +
+    lines.join('\n')
+  );
+}
 /** Defaults for runtime.continuity: the newest 60 person messages/replies, up to 60% of historyChars. */
 export const DEFAULT_CONTINUITY = { messages: 60, share: 0.6 };
 const MAX_CONTINUITY_MESSAGE_CHARS = 4000;
@@ -371,6 +399,8 @@ export function buildContext(
           : ''),
       12000,
     ),
+    // Before the skill list, which an over-budget prompt keeps at its tail.
+    fit('feature index', FEATURES_FILE, featureIndex(), 6000),
     fit(
       'skill inventory',
       path.join(session.workspace, 'artifacts', 'skills-index.txt'),

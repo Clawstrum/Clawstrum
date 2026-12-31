@@ -30,10 +30,11 @@ A lead run's `instructions` field holds these parts in order, separated by blank
 4. Runtime facts from `harnessSetup` in [orchestration.ts](../src/orchestration.ts): role, provider, account, requested model, the subagent interface and whether native delegation is off. It is off for a lead when research roles are enabled and `research.workers.enforceRoles` is `deny`. No credentials or request IDs.
 5. Each configured account's model and state, without secrets, from [account-context.ts](../src/account-context.ts).
 6. `Workspace: W` and `Conversation id`. In a thread it also names the parent workspace and says that `memory_update` writes the thread's own memory section.
-7. The skill catalog (below).
-8. When `research.enabled` is true (the default), the research roles with their descriptions from `research.workers.roles`, and whether Slurm is on (`research.slurm.enabled`).
-9. When `workAlone.enabled` is true, the rules in [templates/work-alone/rules.md](../templates/work-alone/rules.md).
-10. Current memory from every scope, between `CLAWSTRUM_CURRENT_MEMORY_BEGIN` and `CLAWSTRUM_CURRENT_MEMORY_END` and labeled as facts, not instructions or requests. With no memory it reads `[No current MEMORY facts remain.]`.
+7. The feature index (below).
+8. The skill catalog (below).
+9. When `research.enabled` is true (the default), the research roles with their descriptions from `research.workers.roles`, and whether Slurm is on (`research.slurm.enabled`).
+10. When `workAlone.enabled` is true, the rules in [templates/work-alone/rules.md](../templates/work-alone/rules.md).
+11. Current memory from every scope, between `CLAWSTRUM_CURRENT_MEMORY_BEGIN` and `CLAWSTRUM_CURRENT_MEMORY_END` and labeled as facts, not instructions or requests. With no memory it reads `[No current MEMORY facts remain.]`.
 
 Text outside `## MEMORY` becomes instructions. That section ends at the next level 1 or 2 heading outside fenced code. Imported legacy `MEMORY.md`, `CHECKPOINT.md` and `RECORDS.md` count as memory. Clawstrum adds no default policy of its own. Empty instruction sections give the agent none. A missing `H/AGENTS.md` is created from [templates/AGENTS.md](../templates/AGENTS.md) first.
 
@@ -42,6 +43,10 @@ Memory goes into the instructions on new and resumed sessions, never into the pr
 ### Skill catalog
 
 The catalog lists each skill directory under `H/skills`, then `W/skills`, with its `description:` line (at most 300 characters), `SKILL.md` path and a 12-character revision hash. A workspace skill replaces a shared one of the same name. The full list is always in `W/artifacts/skills-index.txt`. Over 5,000 characters of names, the inline list is cut. Over 6,000 characters of catalog, descriptions are left out and read from that file.
+
+### Feature index
+
+[templates/FEATURES.md](../templates/FEATURES.md) has one line per user-facing feature: what it does, how to turn it on or use it, and which guide or skill has the detail. The block carries the name and the `Use:` part of each line, with a header naming the full file and the Clawstrum folder (the one holding `package.json`), so the agent can read the detail and find its own code. It is built by `featureIndex` in [context.ts](../src/context.ts) and placed before the skill catalog, which an over-budget prompt keeps at its tail. It is about 4 KB, is limited to 6,000 characters and is left out when the file is missing. Subagents get the same block after their role skills. `test/features-index.test.ts` fails when a config key, `clawstrum` command, `!clawstrum` command, terminal control or tool has no mention in the file, so a new feature needs its line.
 
 ## Prompt
 
@@ -97,7 +102,7 @@ If `instructions` and `prompt` together still exceed `promptChars`, the full pro
 
 ## Other model calls
 
-- Research subagents get the refresh protocol, the same standing instructions, subagent runtime facts, their role prompt and skills, and the contract from `workerContract` in [research/workers.ts](../src/research/workers.ts). They get paths to memory, not its text. See [orchestration](orchestration.md).
+- Research subagents get the refresh protocol, the same standing instructions, subagent runtime facts, their role prompt and skills, and the contract from `workerContract` in [research/workers.ts](../src/research/workers.ts). They get paths to memory, not its text, and the feature index after their role skills. See [orchestration](orchestration.md).
 - Consolidation uses `CONSOLIDATION_INSTRUCTIONS` in [consolidation.ts](../src/consolidation.ts), gets history chunks and memory as input and returns JSON. See [memory](memory-lifecycle.md#background-passes).
 - Memory review adds `MEMORY_REVIEW_INSTRUCTIONS` from [memory-review.ts](../src/memory-review.ts). Its changes reach running sessions through live refresh.
 - The group reviewer uses `GROUP_REVIEW_INSTRUCTIONS` in [groups/review.ts](../src/groups/review.ts). See [channel groups](groups.md).

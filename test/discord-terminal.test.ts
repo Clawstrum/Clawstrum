@@ -404,7 +404,7 @@ test('a terminal shell cannot see secrets from the daemon environment', async (t
   assert.match(sent[1].content, /has-path/);
 });
 
-test('the bundled terminal-channel skill loads and the default AGENTS.md points to it', async () => {
+test('the bundled terminal-channel skill loads and the feature index points to it', async () => {
   const { readSkills } = await import('../src/context.js');
   const root = path.resolve(import.meta.dirname, '..');
   const skills = readSkills([path.join(root, 'templates/skills')]);
@@ -419,7 +419,12 @@ test('the bundled terminal-channel skill loads and the default AGENTS.md points 
   for (const fact of ['`discord.terminalChannelIds`', '`!reset`', '`^C`', '`!status`', '600000'])
     assert.ok(text.includes(fact), fact);
   assert.match(text, /never reaches you or any model/);
+  // Every prompt carries templates/FEATURES.md, and the default AGENTS.md says to read it for any
+  // question about Clawstrum itself; its terminal line names the skill and the wrong list.
+  const features = fs.readFileSync(path.join(root, 'templates/FEATURES.md'), 'utf8');
+  const line = features.split('\n').find((l) => l.startsWith('- Terminal channels:')) ?? '';
+  assert.match(line, /skill terminal-channel/);
+  assert.match(line, /never also in channelIds/);
   const agents = fs.readFileSync(path.join(root, 'templates/AGENTS.md'), 'utf8');
-  assert.match(agents, /`terminal-channel` skill/);
-  assert.match(agents, /never to `discord\.channelIds`/);
+  assert.match(agents, /read the feature index/);
 });
