@@ -255,7 +255,10 @@ test(
       'echo "[${FAKE_LIVE_TOKEN:-absent}] [$TERM]"; sleep 30',
       os.tmpdir(),
     );
-    const shown = await until('env line', () => /\[absent\] \[screen/.test(screen()) && screen());
+    const shown = await until(
+      'env line',
+      () => /\[absent\] \[(screen|tmux)/.test(screen()) && screen(),
+    );
     assert.ok(!shown.includes('fake-value'));
   },
 );
