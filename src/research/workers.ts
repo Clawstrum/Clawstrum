@@ -12,7 +12,14 @@ import { AccountPool, classifyError, isModelRefusal } from '../accounts.js';
 import { getModelOverride, withModelOverride } from '../account-routing.js';
 import { accountEnvironment } from '../providers.js';
 import { writePrivate } from '../files.js';
-import { bounded, hostTimeZone, readSkills, skillCatalog, skillHints } from '../context.js';
+import {
+  bounded,
+  featureIndex,
+  hostTimeZone,
+  readSkills,
+  skillCatalog,
+  skillHints,
+} from '../context.js';
 import { abortAfter } from '../async.js';
 import { researchWake } from './records.js';
 import { researchEnvironment } from './config.js';
@@ -1004,7 +1011,8 @@ export class ResearchWorkers {
       : quotaContinuing
         ? QUOTA_CONTINUE_PROMPT
         : `${brief}\n\n${instructionSnapshot.memory}${notesBlock}${hints ? `\n\n${hints}` : ''}`;
-    const instructions = `${REFRESH_PROTOCOL}\n${instructionSnapshot.instructions}\n${harnessSetup(routed, config.research, true)}\n${role.prompt}${catalog}\n${workerContract(dir, config.research.workers.resultChars, role.maxTurns)}`;
+    const features = featureIndex();
+    const instructions = `${REFRESH_PROTOCOL}\n${instructionSnapshot.instructions}\n${harnessSetup(routed, config.research, true)}\n${role.prompt}${catalog}${features ? `\n\n${features}` : ''}\n${workerContract(dir, config.research.workers.resultChars, role.maxTurns)}`;
     patchWorkerProfile(this.store, row.id, {
       provider: routed.provider,
       model: routed.model,

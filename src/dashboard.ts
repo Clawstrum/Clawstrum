@@ -19,7 +19,7 @@ import {
   rulesPath,
 } from './account-registry.js';
 import type { Store } from './store.js';
-import { readSkills, skillFiles, type SkillEntry } from './context.js';
+import { FEATURES_FILE, featureLines, readSkills, skillFiles, type SkillEntry } from './context.js';
 import { DEFAULT_AGENTS } from './default-instructions.js';
 import { BASE_PROMPT } from './base-prompt.js';
 import { REFRESH_PROTOCOL, DELIVERY_PROTOCOL } from './instructions.js';
@@ -335,6 +335,7 @@ export function dashboardWatchedFiles(
     rulesPath(home),
   ]);
   files.add(buildInfoFile());
+  files.add(FEATURES_FILE);
   for (const channelId of registeredChannelIds(config)) {
     const workspace = channelRow(reader, channelId, []).workspace;
     if (workspace) files.add(path.join(workspace, 'AGENTS.md'));
@@ -616,6 +617,14 @@ export function renderDashboardPosts(data: DashboardData): DashboardPost[] {
     summary: summarize(skillLines),
     body: skillLines.join('\n'),
   });
+  const features = readOptional(FEATURES_FILE).trim();
+  if (features)
+    posts.push({
+      key: 'features',
+      title: title('Features'),
+      summary: summarize(featureLines(features)),
+      body: features,
+    });
   const roleLines = Object.entries(data.config.research.workers.roles).map(
     ([roleName, role]) =>
       `${roleName}: ${role.description}; claude=${role.models.claude ?? 'unset'}, codex=${role.models.codex ?? 'unset'}, gemini=${role.models.gemini ?? 'unset'}; effort=${role.effort}; maxTurns=${role.maxTurns || 'unlimited'}`,

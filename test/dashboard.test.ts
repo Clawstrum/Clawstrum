@@ -40,7 +40,7 @@ test('schema walk renders current value, default and type for a config section',
     runtimePost.body,
     /runtime\.maintenance\.maxCallsPerDay: current=96, default=96, type=integer/,
   );
-  // Overview, every config section, two tool posts, skills, roles, channels and the built-in
+  // Overview, every config section, two tool posts, skills, features, roles, channels and the built-in
   // system prompt post are always present, even with nothing synced yet.
   for (const key of [
     'overview',
@@ -54,6 +54,7 @@ test('schema walk renders current value, default and type for a config section',
     'tools:lead',
     'tools:subagent',
     'skills',
+    'features',
     'subagent-roles',
     'channels',
     'agents-shared',
