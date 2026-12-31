@@ -99,7 +99,7 @@ import { supervisedProviders } from './supervisor.js';
 import { processTree } from './diagnostics.js';
 import { abortAfter } from './async.js';
 import { writePrivate } from './files.js';
-import { normalizeMessageText, stripQuietMarker } from './message-text.js';
+import { endsWithQuietMarker, normalizeMessageText, stripQuietMarker } from './message-text.js';
 import { WatchMonitor } from './watches.js';
 import { drainingRestart } from './restart.js';
 import { randomUUID } from 'node:crypto';
@@ -118,6 +118,9 @@ const SILENT_ECHO =
 const SENT_ECHO =
   /already (sent|went out|reported|handled)|(sent|out|reported) (a|\d+|two|one) minutes? ago|(status|update|result)s? (was |were )?(already |just )?(sent|went out|posted|reported)\b/i;
 const SENT_ECHO_WINDOW_MS = 2 * 60 * 60_000;
+/** Opening of a wake reply that narrates its own silence ("I didn't send you anything this time"). */
+const NOT_SENT_NOTE =
+  /^\W*(nothing (was |is )?(sent|posted)|i (didn['’]t|did not) (send|message|post)|no (message|update) (was |is )?(sent|posted)|i['’]?m staying quiet|i am staying quiet|not sending)/i;
 
 /** Inbound id prefix for the follow-up that recovers a turn the CLI refused every tool call in. */
 const DENIAL_RECOVERY = 'denial-recovery:';
@@ -2357,7 +2360,17 @@ export class Engine {
               chars: reply.length,
               text: reply.slice(0, 300),
             });
-          const quiet = (!!result.trim() && !reply) || wakeEcho || workerCheckSilent;
+          // A wake answered with a note that says nothing was sent, then the silence marker, meant
+          // to stay quiet; the note is kept in the event log, not posted (see endsWithQuietMarker).
+          // Real status text that ends with the marker is still posted.
+          const quietIntent =
+            taskRun && !!reply && !sent && NOT_SENT_NOTE.test(reply) && endsWithQuietMarker(result);
+          if (quietIntent)
+            this.store.event(session.id, run.id, 'trailing_quiet_suppressed', {
+              chars: reply.length,
+              text: reply.slice(0, 300),
+            });
+          const quiet = (!!result.trim() && !reply) || wakeEcho || workerCheckSilent || quietIntent;
           // Only a person's request must get an answer. Otherwise two bots in one channel answer each
           // other's status notes. A run whose inputs are all wakes or bot messages has no person
           // waiting on it.

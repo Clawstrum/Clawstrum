@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Engine } from '../src/engine.js';
-import { stripQuietMarker } from '../src/message-text.js';
+import { endsWithQuietMarker, stripQuietMarker } from '../src/message-text.js';
 import { fixture, settle } from './helpers.js';
 
 test('human and mixed turns stay quiet after an actual tool reply', async (t) => {
@@ -129,5 +129,46 @@ test('recent long messages suppress only equivalent delivered text, never a dist
       delivered,
     );
     assert.equal(f.store.get<any>('SELECT status FROM runs').status, 'done');
+  }
+});
+
+test('endsWithQuietMarker detects a trailing marker outside code examples', () => {
+  assert.equal(endsWithQuietMarker('Nothing was sent.\n\nCLAWSTRUM_QUIET'), true);
+  assert.equal(endsWithQuietMarker('Restarted it. CLAWSTRUM_QUIET  '), true);
+  assert.equal(endsWithQuietMarker('The answer is 42.'), false);
+  assert.equal(endsWithQuietMarker('CLAWSTRUM_QUIET\nThe answer is 42.'), false);
+  assert.equal(endsWithQuietMarker('Example:\n```\nCLAWSTRUM_QUIET'), false);
+});
+
+test('a wake answered with a nothing-sent note plus a trailing marker posts nothing; a human turn still gets the note', async (t) => {
+  for (const kind of ['task', 'human'] as const) {
+    const f = fixture(t);
+    if (kind === 'task')
+      f.store.enqueue({
+        id: 'wake',
+        sessionId: f.session.id,
+        author: 'Clawstrum research monitor',
+        kind: 'task',
+        content: 'Subagent finished',
+      });
+    else f.enqueue('human');
+    const provider = {
+      async run() {
+        return 'Nothing was sent to you, because you asked for one summary a day.\n\nCLAWSTRUM_QUIET';
+      },
+    };
+    const engine = new Engine(f.config, f.store, { claude: provider, codex: provider });
+    engine.tick();
+    await settle(engine);
+    const out = f.store.all<any>('SELECT content FROM outbox').map((r) => r.content);
+    const events = f.store.all("SELECT * FROM events WHERE type='trailing_quiet_suppressed'");
+    if (kind === 'task') {
+      assert.deepEqual(out, []);
+      assert.equal(events.length, 1);
+    } else {
+      assert.deepEqual(out, ['Nothing was sent to you, because you asked for one summary a day.']);
+      assert.equal(events.length, 0);
+    }
+    await engine.stop();
   }
 });
