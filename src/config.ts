@@ -46,6 +46,20 @@ const schema = z
         allowAllSenders: z.boolean().default(false),
         respondToBots: z.boolean().default(false),
         mentionOnlyWithBots: z.boolean().default(true),
+        // Channels that work as a shell: an owner's message runs as a command and the reply is its
+        // output. Never routed to a model, never given a session. See src/terminal.ts.
+        terminalChannelIds: z.array(snowflake).default([]),
+        terminal: z
+          .object({
+            commandTimeoutMs: z.number().int().min(1000).default(600000),
+            // Longest reply sent inline; longer output also goes out as a .txt attachment.
+            maxOutputChars: z.number().int().min(200).max(2000).default(1900),
+            shell: z.string().min(1).default('/bin/bash'),
+            // Unset means the daemon user's home directory.
+            cwd: z.string().min(1).optional(),
+          })
+          .strict()
+          .prefault({}),
         dashboard: z
           .object({
             enabled: z.boolean().default(false),
@@ -504,7 +518,27 @@ export function reloadChannelIds(
     added.push(...add);
     removed.push(...remove);
   }
+  // Terminal channels are registered the same way, without a restart.
+  const terminals = config.discord.terminalChannelIds;
+  const nextTerminals = fresh.discord.terminalChannelIds;
+  if (terminals.join() !== nextTerminals.join())
+    terminals.splice(0, terminals.length, ...nextTerminals);
   return { added, removed };
+}
+/** Settings that load but probably do not do what was meant; the daemon logs each at start. */
+export function configWarnings(config: Config): string[] {
+  const warnings: string[] = [];
+  for (const id of config.discord.terminalChannelIds) {
+    if (config.discord.channelIds.includes(id))
+      warnings.push(
+        `Channel ${id} is in both discord.channelIds and discord.terminalChannelIds; it works as a terminal only (messages run as shell commands, never reach the agent). Remove it from one list.`,
+      );
+    if (id === config.discord.noticeChannelId || id === config.discord.dashboard.channelId)
+      warnings.push(
+        `Channel ${id} is a terminal channel and also the notice or dashboard channel; Clawstrum posts there, but messages in it run as shell commands.`,
+      );
+  }
+  return warnings;
 }
 /**
  * Return a check the daemon can call on every tick. At most once per interval it compares the

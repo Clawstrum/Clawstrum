@@ -8,7 +8,7 @@ Clawstrum reads `config.json` from `CLAWSTRUM_HOME` (default `~/.clawstrum`). `c
 - Clawstrum validates a configuration before writing it and replaces the file atomically.
 - `~` expands to your home. Relative account homes, executables and voice paths resolve against `CLAWSTRUM_HOME`.
 - Account IDs are unique, and two accounts of one provider can't share a home.
-- Most changes need a restart. The daemon applies `discord.channelIds` and `accounts` within a few seconds (see [subscriptions](subscriptions.md#account-registry)). An invalid file is reported once and the running configuration stays.
+- Most changes need a restart. The daemon applies `discord.channelIds`, `discord.terminalChannelIds` and `accounts` within a few seconds (see [subscriptions](subscriptions.md#account-registry)). An invalid file is reported once and the running configuration stays.
 - A running turn keeps the configuration it started with. `AGENTS.md` and skills are read again on each attempt.
 
 ## Top level
@@ -31,6 +31,11 @@ An ID is 5 to 25 digits.
 | `discord.guildId`                   | unset               | Accept server input only from this server, and register the slash command there                   |
 | `discord.applicationId`             | unset               | Saved by setup to print the invite link again. Unused at run time                                 |
 | `discord.channelIds`                | `[]`                | Channels the agent answers in, with their threads. Empty means no server channel                  |
+| `discord.terminalChannelIds`        | `[]`                | Owner messages run as shell commands; no model sees them. [Setup](setup.md#terminal-channels)     |
+| `discord.terminal.commandTimeoutMs` | `600000`            | Time limit per terminal command, at least 1000. The command gets SIGINT, then SIGKILL             |
+| `discord.terminal.maxOutputChars`   | `1900`              | Longest terminal reply sent inline, 200 to 2000. Longer output also comes as a `.txt` file        |
+| `discord.terminal.shell`            | `/bin/bash`         | Shell a terminal channel runs                                                                     |
+| `discord.terminal.cwd`              | unset               | Start directory of a terminal shell. Unset means the daemon user's home                           |
 | `discord.noticeChannelId`           | unset               | Channel for quota warnings, account and model switches, group-review issues and `doctor --notify` |
 | `discord.plainDashes`               | `true`              | Replace em and en dashes in outgoing prose with hyphens. Code, quotes, paths and URLs stay        |
 | `discord.sendAdviceChars`           | `0`                 | Above 0, a sent message longer than this still goes out and the agent is asked to be shorter      |

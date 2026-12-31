@@ -12,6 +12,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import {
   accountsReloader,
   channelReloader,
+  configWarnings,
   configSchema,
   readConfig,
   saveConfig,
@@ -655,6 +656,8 @@ async function start(config: Config, store: Store): Promise<void> {
   const profiler = new RuntimeProfiler(store);
   // New Discord channels in config.json take effect without a restart.
   const reloadChannels = channelReloader(store.home, config);
+  for (const warning of configWarnings(config))
+    console.warn(JSON.stringify({ level: 'warn', event: 'config_warning', message: warning }));
   // Account changes (runtime/accounts.json or config.json accounts) take effect the same way.
   const reloadAccounts = accountsReloader(store.home, config);
   let timer: NodeJS.Timeout | undefined;
